@@ -16,12 +16,28 @@ pub struct NoteMeta {
     pub updated_at: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     /// "light" | "dark"；缺省时跟随系统
     pub theme: Option<String>,
     pub last_folder: Option<String>,
+    /// 笔记栏宽度（逻辑像素）；缺省时用默认宽度，加载时按窗口可用空间夹紧
+    pub notes_width: Option<f32>,
+    pub show_files: bool,
+    pub show_notes: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: None,
+            last_folder: None,
+            notes_width: None,
+            show_files: true,
+            show_notes: true,
+        }
+    }
 }
 
 fn now_ms() -> u64 {
@@ -66,6 +82,13 @@ pub fn data_dir() -> Result<PathBuf, String> {
 pub fn notes_dir() -> Result<PathBuf, String> {
     let dir = data_dir()?.join("notes");
     fs::create_dir_all(&dir).map_err(|e| format!("创建笔记目录失败：{e}"))?;
+    Ok(dir)
+}
+
+/// 未打开文件夹时拖入文档的默认存放目录（应用数据目录下 `library/`）。
+pub fn library_dir() -> Result<PathBuf, String> {
+    let dir = data_dir()?.join("library");
+    fs::create_dir_all(&dir).map_err(|e| format!("创建默认文档库失败：{e}"))?;
     Ok(dir)
 }
 
@@ -207,6 +230,189 @@ pub fn read_markdown(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|e| format!("读取文件失败：{e}"))?;
     let text = String::from_utf8_lossy(&bytes);
     Ok(text.trim_start_matches('\u{feff}').to_string())
+}
+
+// ---------- 导入拖入的文件 ----------
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ImportSummary {
+    /// 导入后的相对路径（`/` 分隔）。
+    pub imported: Vec<String>,
+    pub renamed: usize,
+    pub skipped_unsupported: usize,
+    pub skipped_same: usize,
+    pub failed: usize,
+}
+
+fn validate_dest_dir(dest_rel_dir: &str) -> Result<PathBuf, String> {
+    let mut clean = PathBuf::new();
+    if dest_rel_dir.is_empty() {
+        return Ok(clean);
+    }
+    for component in Path::new(dest_rel_dir).components() {
+        match component {
+            std::path::Component::Normal(part) => clean.push(part),
+            _ => return Err("非法的目标目录".into()),
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err("非法的目标目录".into());
+    }
+    Ok(clean)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn join_rel(prefix: &str, rel: &str) -> String {
+    if prefix.is_empty() {
+        rel.to_string()
+    } else {
+        format!("{prefix}/{rel}")
+    }
+}
+
+fn import_directory(
+    source: &Path,
+    dest_dir: &Path,
+    normalized_rel_dir: &str,
+    summary: &mut ImportSummary,
+) {
+    let Some(dir_name) = source.file_name() else {
+        summary.skipped_unsupported += 1;
+        return;
+    };
+    let dir_label = dir_name.to_string_lossy();
+    if dir_label.starts_with('.') || dir_label == "node_modules" {
+        summary.skipped_unsupported += 1;
+        return;
+    }
+    let files = match scan_markdown(source) {
+        Ok(files) if !files.is_empty() => files,
+        _ => {
+            summary.skipped_unsupported += 1;
+            return;
+        }
+    };
+    let mut dest_name = dir_name.to_os_string();
+    let mut dest_path = dest_dir.join(&dest_name);
+    if dest_path.exists() && same_file(source, &dest_path) {
+        summary.skipped_same += 1;
+        return;
+    }
+    if dest_path.exists() {
+        let mut n = 1u32;
+        loop {
+            let mut candidate = dir_name.to_os_string();
+            candidate.push(format!(" ({n})"));
+            let candidate_path = dest_dir.join(&candidate);
+            if !candidate_path.exists() {
+                dest_name = candidate;
+                dest_path = candidate_path;
+                break;
+            }
+            n += 1;
+        }
+        summary.renamed += 1;
+    }
+    let folder_rel = join_rel(normalized_rel_dir, &dest_name.to_string_lossy());
+    let mut copied = 0usize;
+    for rel in files {
+        let dest_file = dest_path.join(&rel);
+        let created = dest_file
+            .parent()
+            .map(fs::create_dir_all)
+            .unwrap_or(Ok(()));
+        match created.and_then(|_| fs::copy(source.join(&rel), &dest_file)) {
+            Ok(_) => {
+                copied += 1;
+                summary.imported.push(join_rel(&folder_rel, &rel));
+            }
+            Err(_) => summary.failed += 1,
+        }
+    }
+    if copied == 0 {
+        let _ = fs::remove_dir_all(&dest_path);
+    }
+}
+
+/// 把外部拖入的 Markdown 文件或包含 Markdown 的文件夹复制到 `root` 下的 `dest_rel_dir`
+/// （空串表示根目录）。
+/// 文件：非 Markdown 跳过；同名文件自动重命名为 `name (1).md`、`name (2).md`…；
+/// 源文件已在目标目录（同一文件）时跳过。
+/// 文件夹：递归复制其中的 `.md` / `.markdown` 并保留子目录（跳过非 Markdown、隐藏目录、
+/// `node_modules` 与符号链接），以文件夹名放入目标目录；同名文件夹自动重命名为 `name (1)`…；
+/// 不含 Markdown 的文件夹跳过。
+pub fn import_markdown_files(
+    root: &Path,
+    dest_rel_dir: &str,
+    sources: &[PathBuf],
+) -> Result<ImportSummary, String> {
+    let rel_dir = validate_dest_dir(dest_rel_dir)?;
+    let dest_dir = root.join(&rel_dir);
+    if !dest_dir.is_dir() {
+        return Err("目标文件夹不存在".into());
+    }
+    let normalized_rel_dir = rel_dir
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    let mut summary = ImportSummary::default();
+    for source in sources {
+        if source.is_dir() {
+            import_directory(source, &dest_dir, &normalized_rel_dir, &mut summary);
+            continue;
+        }
+        if !source.is_file() || !is_markdown(source) {
+            summary.skipped_unsupported += 1;
+            continue;
+        }
+        let Some(file_name) = source.file_name() else {
+            summary.skipped_unsupported += 1;
+            continue;
+        };
+        let mut dest_name = file_name.to_os_string();
+        let mut dest_path = dest_dir.join(&dest_name);
+        if dest_path.exists() && same_file(source, &dest_path) {
+            summary.skipped_same += 1;
+            continue;
+        }
+        if dest_path.exists() {
+            let stem = source.file_stem().unwrap_or(file_name);
+            let ext = source.extension().and_then(|e| e.to_str());
+            let mut n = 1u32;
+            loop {
+                let mut candidate = stem.to_os_string();
+                candidate.push(format!(" ({n})"));
+                if let Some(ext) = ext {
+                    candidate.push(".");
+                    candidate.push(ext);
+                }
+                let candidate_path = dest_dir.join(&candidate);
+                if !candidate_path.exists() {
+                    dest_name = candidate;
+                    dest_path = candidate_path;
+                    break;
+                }
+                n += 1;
+            }
+            summary.renamed += 1;
+        }
+        match fs::copy(source, &dest_path) {
+            Ok(_) => {
+                summary
+                    .imported
+                    .push(join_rel(&normalized_rel_dir, &dest_name.to_string_lossy()));
+            }
+            Err(_) => summary.failed += 1,
+        }
+    }
+    Ok(summary)
 }
 
 // ---------- 链接与图片路径 ----------
@@ -596,6 +802,128 @@ mod tests {
     }
 
     #[test]
+    fn import_markdown_files_copies_and_auto_renames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("docs");
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(root.join("guide/advanced")).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join("note.md");
+        fs::write(&src, "# one").unwrap();
+        let png = src_dir.join("pic.png");
+        fs::write(&png, "png").unwrap();
+        let folder = src_dir.join("folder");
+        fs::create_dir(&folder).unwrap();
+
+        let first =
+            import_markdown_files(&root, "guide/advanced", &[src.clone(), png, folder]).unwrap();
+        assert_eq!(first.imported, vec!["guide/advanced/note.md"]);
+        assert_eq!(first.renamed, 0);
+        assert_eq!(first.skipped_unsupported, 2);
+        assert_eq!(
+            fs::read_to_string(root.join("guide/advanced/note.md")).unwrap(),
+            "# one"
+        );
+
+        let second = import_markdown_files(&root, "guide/advanced", &[src.clone()]).unwrap();
+        assert_eq!(second.imported, vec!["guide/advanced/note (1).md"]);
+        assert_eq!(second.renamed, 1);
+
+        let third = import_markdown_files(&root, "guide/advanced", &[src.clone()]).unwrap();
+        assert_eq!(third.imported, vec!["guide/advanced/note (2).md"]);
+        assert_eq!(third.renamed, 1);
+
+        let same = import_markdown_files(
+            &root,
+            "guide/advanced",
+            &[root.join("guide/advanced/note.md")],
+        )
+        .unwrap();
+        assert!(same.imported.is_empty());
+        assert_eq!(same.skipped_same, 1);
+
+        let root_copy = import_markdown_files(&root, "", &[src]).unwrap();
+        assert_eq!(root_copy.imported, vec!["note.md"]);
+        assert_eq!(fs::read_to_string(root.join("note.md")).unwrap(), "# one");
+    }
+
+    #[test]
+    fn import_markdown_folder_preserves_structure_and_auto_renames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("docs");
+        let src = tmp.path().join("course");
+        fs::create_dir_all(root.join("guide")).unwrap();
+        fs::create_dir_all(src.join("week1/deep")).unwrap();
+        fs::create_dir_all(src.join(".git")).unwrap();
+        fs::create_dir_all(src.join("node_modules/pkg")).unwrap();
+        fs::write(src.join("intro.md"), "# intro").unwrap();
+        fs::write(src.join("week1/notes.markdown"), "# notes").unwrap();
+        fs::write(src.join("week1/deep/x.md"), "# deep").unwrap();
+        fs::write(src.join("week1/pic.png"), "png").unwrap();
+        fs::write(src.join(".git/hidden.md"), "# hidden").unwrap();
+        fs::write(src.join("node_modules/pkg/readme.md"), "# dep").unwrap();
+
+        let first = import_markdown_files(&root, "guide", &[src.clone()]).unwrap();
+        assert_eq!(
+            first.imported,
+            vec![
+                "guide/course/intro.md",
+                "guide/course/week1/deep/x.md",
+                "guide/course/week1/notes.markdown",
+            ]
+        );
+        assert_eq!(first.renamed, 0);
+        assert_eq!(first.skipped_unsupported, 0);
+        assert_eq!(
+            fs::read_to_string(root.join("guide/course/week1/notes.markdown")).unwrap(),
+            "# notes"
+        );
+        assert!(!root.join("guide/course/week1/pic.png").exists());
+        assert!(!root.join("guide/course/.git").exists());
+        assert!(!root.join("guide/course/node_modules").exists());
+
+        // 同名文件夹整体重命名为 `course (1)`，不混合已有目录内容
+        let second = import_markdown_files(&root, "guide", &[src.clone()]).unwrap();
+        assert_eq!(
+            second.imported,
+            vec![
+                "guide/course (1)/intro.md",
+                "guide/course (1)/week1/deep/x.md",
+                "guide/course (1)/week1/notes.markdown",
+            ]
+        );
+        assert_eq!(second.renamed, 1);
+
+        // 拖入工作区内同一文件夹：跳过
+        let same =
+            import_markdown_files(&root, "guide", &[root.join("guide/course")]).unwrap();
+        assert!(same.imported.is_empty());
+        assert_eq!(same.skipped_same, 1);
+
+        // 不含 Markdown 的文件夹、隐藏文件夹跳过，且不创建空目录
+        let assets = tmp.path().join("assets");
+        fs::create_dir_all(assets.join("nested")).unwrap();
+        fs::write(assets.join("nested/pic.png"), "png").unwrap();
+        let hidden = tmp.path().join(".secret");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::write(hidden.join("a.md"), "# a").unwrap();
+        let none = import_markdown_files(&root, "", &[assets, hidden]).unwrap();
+        assert!(none.imported.is_empty());
+        assert_eq!(none.skipped_unsupported, 2);
+        assert!(!root.join("assets").exists());
+        assert!(!root.join(".secret").exists());
+    }
+
+    #[test]
+    fn import_markdown_files_rejects_bad_target_and_missing_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("x.md");
+        fs::write(&src, "x").unwrap();
+        assert!(import_markdown_files(tmp.path(), "../escape", &[src.clone()]).is_err());
+        assert!(import_markdown_files(tmp.path(), "missing", &[src]).is_err());
+    }
+
+    #[test]
     fn read_markdown_rejects_non_markdown_and_strips_bom() {
         let tmp = tempfile::tempdir().unwrap();
         let md = tmp.path().join("doc.md");
@@ -733,12 +1061,38 @@ mod tests {
         let s = Settings {
             theme: Some("dark".into()),
             last_folder: Some("D:/docs".into()),
+            notes_width: Some(412.5),
+            show_files: false,
+            show_notes: false,
         };
         write_settings(&path, &s).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.contains("\"lastFolder\""));
+        assert!(raw.contains("\"notesWidth\""));
+        assert!(raw.contains("\"showFiles\""));
+        assert!(raw.contains("\"showNotes\""));
         let back: Settings = serde_json::from_str(&raw).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn legacy_settings_keep_defaults_for_new_fields() {
+        let s: Settings =
+            serde_json::from_str(r#"{"theme":"dark","lastFolder":"D:/docs"}"#).unwrap();
+        assert_eq!(s.theme.as_deref(), Some("dark"));
+        assert_eq!(s.last_folder.as_deref(), Some("D:/docs"));
+        assert_eq!(s.notes_width, None);
+        assert!(s.show_files);
+        assert!(s.show_notes);
+
+        let s: Settings =
+            serde_json::from_str(r#"{"notesWidth":null,"showNotes":false}"#).unwrap();
+        assert_eq!(s.notes_width, None);
+        assert!(s.show_files);
+        assert!(!s.show_notes);
+
+        assert!(serde_json::from_str::<Settings>(r#"{"notesWidth":"wide"}"#).is_err());
+        assert!(serde_json::from_str::<Settings>(r#"{"showFiles":1}"#).is_err());
     }
 
     #[test]
