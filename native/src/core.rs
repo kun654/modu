@@ -2,12 +2,16 @@
 
 use egui_commonmark_backend::pulldown::parser_options;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const UNTITLED: &str = "无标题笔记";
 const APP_ID: &str = "com.myviewer.app";
+
+/// 笔记绑定索引：笔记 ID → 打开文档的规范化绝对路径（文档 key）。
+pub type NoteBindings = std::collections::BTreeMap<String, String>;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NoteMeta {
@@ -21,7 +25,13 @@ pub struct NoteMeta {
 pub struct Settings {
     /// "light" | "dark"；缺省时跟随系统
     pub theme: Option<String>,
+    /// 旧版单文件夹字段，仅用于迁移到 `open_folders`，不再写回
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_folder: Option<String>,
+    /// 同时打开的文件夹列表（按打开顺序）
+    pub open_folders: Vec<String>,
+    /// 左侧文件树中已关闭（隐藏）的文件/文件夹：根文件夹路径 → 相对路径列表
+    pub closed_items: BTreeMap<String, Vec<String>>,
     /// 笔记栏宽度（逻辑像素）；缺省时用默认宽度，加载时按窗口可用空间夹紧
     pub notes_width: Option<f32>,
     pub show_files: bool,
@@ -33,6 +43,8 @@ impl Default for Settings {
         Self {
             theme: None,
             last_folder: None,
+            open_folders: Vec::new(),
+            closed_items: BTreeMap::new(),
             notes_width: None,
             show_files: true,
             show_notes: true,
@@ -85,9 +97,14 @@ pub fn notes_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// 默认文档库路径（不创建目录）。
+pub fn default_library_path() -> Result<PathBuf, String> {
+    Ok(data_dir()?.join("library"))
+}
+
 /// 未打开文件夹时拖入文档的默认存放目录（应用数据目录下 `library/`）。
 pub fn library_dir() -> Result<PathBuf, String> {
-    let dir = data_dir()?.join("library");
+    let dir = default_library_path()?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建默认文档库失败：{e}"))?;
     Ok(dir)
 }
@@ -614,6 +631,60 @@ pub fn doc_image_scheme(folder: &Path, doc_rel: &str) -> String {
 
 // ---------- 笔记 ----------
 
+pub fn note_bindings_path() -> Result<PathBuf, String> {
+    Ok(data_dir()?.join("note_bindings.json"))
+}
+
+/// 读取绑定索引；文件缺失、损坏或含非法条目时忽略对应内容，不影响笔记本身。
+pub fn load_note_bindings(path: &Path) -> NoteBindings {
+    let Ok(text) = fs::read_to_string(path) else {
+        return NoteBindings::new();
+    };
+    let Ok(raw) = serde_json::from_str::<NoteBindings>(&text) else {
+        return NoteBindings::new();
+    };
+    raw.into_iter()
+        .filter(|(id, doc)| valid_note_id(id) && !doc.is_empty())
+        .collect()
+}
+
+/// 原子保存绑定索引（先写同目录临时文件再 rename）。
+pub fn save_note_bindings(path: &Path, bindings: &NoteBindings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建绑定索引目录失败：{e}"))?;
+    }
+    let text = serde_json::to_string_pretty(bindings)
+        .map_err(|e| format!("序列化笔记绑定失败：{e}"))?;
+    let tmp = path.with_file_name(format!(
+        ".note_bindings.{}.{}.tmp",
+        std::process::id(),
+        now_ms()
+    ));
+    if let Err(e) = fs::write(&tmp, text) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("保存笔记绑定失败：{e}"));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("保存笔记绑定失败：{e}"));
+    }
+    Ok(())
+}
+
+/// 打开文档的稳定标识：规范化绝对路径，分隔符统一为 `/` 并去掉 Windows verbatim 前缀。
+pub fn doc_key(folder: &Path, rel: &str) -> String {
+    let full = folder.join(rel);
+    let path = fs::canonicalize(&full).unwrap_or(full);
+    let text = path.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = text.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = text.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        text
+    }
+}
+
 pub fn note_title(content: &str) -> String {
     for line in content.lines() {
         let line = line.trim();
@@ -936,6 +1007,53 @@ mod tests {
     }
 
     #[test]
+    fn note_bindings_roundtrip_and_filter_invalid_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("note_bindings.json");
+        assert!(load_note_bindings(&path).is_empty());
+
+        let mut bindings = NoteBindings::new();
+        bindings.insert("note-1.md".into(), "D:/docs/a.md".into());
+        bindings.insert("note-2.md".into(), "D:/docs/b.md".into());
+        save_note_bindings(&path, &bindings).unwrap();
+        assert_eq!(load_note_bindings(&path), bindings);
+        let leftovers: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        fs::write(
+            &path,
+            r#"{"note-2.md":"D:/b.md","../bad.md":"D:/c.md","note-3.md":""}"#,
+        )
+        .unwrap();
+        let loaded = load_note_bindings(&path);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get("note-2.md").map(String::as_str), Some("D:/b.md"));
+
+        fs::write(&path, "not json").unwrap();
+        assert!(load_note_bindings(&path).is_empty());
+    }
+
+    #[test]
+    fn doc_key_is_canonical_absolute_and_normalized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let doc = tmp.path().join("guide").join("reading.md");
+        fs::create_dir_all(doc.parent().unwrap()).unwrap();
+        fs::write(&doc, "# t").unwrap();
+        let key = doc_key(tmp.path(), "guide/reading.md");
+        assert!(!key.contains('\\'));
+        assert!(!key.starts_with("//?/"));
+        assert!(key.ends_with("/guide/reading.md"));
+        assert_eq!(
+            key,
+            doc_key(&tmp.path().join("guide"), "../guide/./reading.md")
+        );
+    }
+
+    #[test]
     fn note_ids_are_validated_against_traversal() {
         assert!(valid_note_id("note-1730000000000.md"));
         assert!(valid_note_id("a_b-1.md"));
@@ -1060,14 +1178,21 @@ mod tests {
         assert!(serde_json::from_str::<Settings>("{}").is_ok());
         let s = Settings {
             theme: Some("dark".into()),
-            last_folder: Some("D:/docs".into()),
+            last_folder: None,
+            open_folders: vec!["D:/docs".into(), "D:/notes".into()],
+            closed_items: BTreeMap::from([(
+                "D:/docs".to_string(),
+                vec!["guide".to_string(), "old.md".to_string()],
+            )]),
             notes_width: Some(412.5),
             show_files: false,
             show_notes: false,
         };
         write_settings(&path, &s).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
-        assert!(raw.contains("\"lastFolder\""));
+        assert!(raw.contains("\"openFolders\""));
+        assert!(!raw.contains("\"lastFolder\""));
+        assert!(raw.contains("\"closedItems\""));
         assert!(raw.contains("\"notesWidth\""));
         assert!(raw.contains("\"showFiles\""));
         assert!(raw.contains("\"showNotes\""));
@@ -1081,9 +1206,16 @@ mod tests {
             serde_json::from_str(r#"{"theme":"dark","lastFolder":"D:/docs"}"#).unwrap();
         assert_eq!(s.theme.as_deref(), Some("dark"));
         assert_eq!(s.last_folder.as_deref(), Some("D:/docs"));
+        assert!(s.open_folders.is_empty());
+        assert!(s.closed_items.is_empty());
         assert_eq!(s.notes_width, None);
         assert!(s.show_files);
         assert!(s.show_notes);
+
+        let s: Settings =
+            serde_json::from_str(r#"{"openFolders":["D:/docs","D:/notes"]}"#).unwrap();
+        assert_eq!(s.open_folders, vec!["D:/docs".to_string(), "D:/notes".to_string()]);
+        assert_eq!(s.last_folder, None);
 
         let s: Settings =
             serde_json::from_str(r#"{"notesWidth":null,"showNotes":false}"#).unwrap();

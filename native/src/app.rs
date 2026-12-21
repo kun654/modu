@@ -9,7 +9,8 @@ use egui::{
 };
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use egui_software_backend::SoftwareBackend;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,8 @@ const NARROW_BREAKPOINT: f32 = 1100.0;
 const NOTES_MIN_WIDTH: f32 = 220.0;
 const NOTES_MAX_WIDTH: f32 = 520.0;
 const READER_MIN_WIDTH: f32 = 200.0;
+const OPEN_FOLDER_HINT: &str = "打开一个本地 Markdown 文件夹，从左侧选择文档开始阅读。";
+const SELECT_DOC_HINT: &str = "从左侧选择一篇文档开始阅读。";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct LayoutMetrics {
@@ -95,6 +98,20 @@ enum NoteMode {
     Preview,
 }
 
+/// 笔记栏视图：仅当前文档关联的笔记，或全部笔记。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotesScope {
+    Doc,
+    All,
+}
+
+/// 左侧栏中一个已打开的根文件夹及其 Markdown 文件列表。
+#[derive(Debug, Clone)]
+struct OpenFolder {
+    path: PathBuf,
+    files: Vec<String>,
+}
+
 pub struct MyViewer {
     notes_dir: Option<PathBuf>,
     settings: Settings,
@@ -105,8 +122,8 @@ pub struct MyViewer {
     image_loader: Arc<ImageLoader>,
 
     // 文档
-    folder: Option<PathBuf>,
-    files: Vec<String>,
+    folders: Vec<OpenFolder>,
+    active_root: Option<PathBuf>,
     active_file: Option<String>,
     doc_markdown: String,
     doc_links: Vec<String>,
@@ -116,6 +133,9 @@ pub struct MyViewer {
 
     // 笔记
     notes: Vec<NoteMeta>,
+    note_bindings: core::NoteBindings,
+    note_bindings_path: Option<PathBuf>,
+    notes_scope: NotesScope,
     active_note: Option<NoteMeta>,
     note_content: String,
     note_mode: NoteMode,
@@ -128,7 +148,6 @@ pub struct MyViewer {
 
     // 外部拖入
     drop_zones: Vec<DropZone>,
-    drop_root_rect: Option<egui::Rect>,
     drag_preview: Option<DragPreview>,
 
     // 浮层
@@ -137,7 +156,8 @@ pub struct MyViewer {
 
 impl MyViewer {
     pub fn new(ctx: &egui::Context) -> Self {
-        let settings = core::load_settings();
+        let mut settings = core::load_settings();
+        let saved_folders = take_saved_folders(&mut settings);
         // 先安装内置加载器，再注册受限的 file:// 加载器（后注册者优先尝试），
         // 避免阅读区与笔记预览的本地图片绕过目录校验直接读盘
         egui_extras::install_image_loaders(ctx);
@@ -149,6 +169,11 @@ impl MyViewer {
             None
         };
         let theme = resolve_theme(settings.theme.as_deref(), system_dark);
+        let note_bindings_path = core::note_bindings_path().ok();
+        let note_bindings = note_bindings_path
+            .as_deref()
+            .map(core::load_note_bindings)
+            .unwrap_or_default();
         let mut app = Self {
             notes_dir: core::notes_dir().ok(),
             settings,
@@ -157,15 +182,18 @@ impl MyViewer {
             theme,
             applied_theme: None,
             image_loader,
-            folder: None,
-            files: Vec::new(),
+            folders: Vec::new(),
+            active_root: None,
             active_file: None,
             doc_markdown: String::new(),
             doc_links: Vec::new(),
             doc_image_scheme: String::new(),
-            reader_hint: "打开一个本地 Markdown 文件夹，从左侧选择文档开始阅读。".into(),
+            reader_hint: OPEN_FOLDER_HINT.into(),
             doc_cache: CommonMarkCache::default(),
             notes: Vec::new(),
+            note_bindings,
+            note_bindings_path,
+            notes_scope: NotesScope::All,
             active_note: None,
             note_content: String::new(),
             note_mode: NoteMode::Edit,
@@ -176,7 +204,6 @@ impl MyViewer {
             confirm_delete: None,
             note_cache: CommonMarkCache::default(),
             drop_zones: Vec::new(),
-            drop_root_rect: None,
             drag_preview: None,
             toast: None,
         };
@@ -189,14 +216,25 @@ impl MyViewer {
             None => app.toast("无法定位应用数据目录，笔记功能不可用"),
         }
 
-        // 恢复上次打开的文件夹；失败（例如文件夹已被删除）时静默忽略
-        if let Some(dir) = app.settings.last_folder.clone() {
-            if let Ok(files) = core::scan_markdown(std::path::Path::new(&dir)) {
-                app.folder = Some(PathBuf::from(dir));
-                app.files = files;
-                app.reader_hint = "从左侧选择一篇文档开始阅读。".into();
+        // 恢复上次打开的文件夹列表；已删除的目录静默忽略
+        for dir in saved_folders {
+            let path = PathBuf::from(dir);
+            if app.folders.iter().any(|f| same_folder(&f.path, &path)) {
+                continue;
+            }
+            if let Ok(files) = scan_folder_filtered(&path, &app.settings.closed_items) {
+                app.folders.push(OpenFolder { path, files });
             }
         }
+        if !app.folders.is_empty() {
+            app.reader_hint = SELECT_DOC_HINT.into();
+        }
+        app.settings.open_folders = app
+            .folders
+            .iter()
+            .map(|f| f.path.to_string_lossy().into_owned())
+            .collect();
+        app.settings.last_folder = None;
 
         app.update_image_roots();
         app.apply_theme(ctx);
@@ -205,10 +243,10 @@ impl MyViewer {
 
     fn update_image_roots(&self) {
         let roots: Vec<PathBuf> = self
-            .folder
+            .folders
             .iter()
-            .chain(self.notes_dir.iter())
-            .cloned()
+            .map(|f| f.path.clone())
+            .chain(self.notes_dir.iter().cloned())
             .collect();
         self.image_loader.set_roots(roots);
     }
@@ -288,8 +326,12 @@ impl MyViewer {
     // ---------- 文档 ----------
 
     fn open_folder_dialog(&mut self) {
+        let start = self
+            .active_root
+            .clone()
+            .or_else(|| self.folders.last().map(|f| f.path.clone()));
         let mut dialog = rfd::FileDialog::new();
-        if let Some(folder) = &self.folder {
+        if let Some(folder) = start {
             dialog = dialog.set_directory(folder);
         }
         if let Some(dir) = dialog.pick_folder() {
@@ -298,44 +340,192 @@ impl MyViewer {
     }
 
     fn load_folder(&mut self, dir: PathBuf) {
-        match core::scan_markdown(&dir) {
-            Ok(files) => {
-                self.folder = Some(dir.clone());
-                self.files = files;
-                self.update_image_roots();
-                self.reset_reader("从左侧选择一篇文档开始阅读。");
-                self.settings.last_folder = Some(dir.to_string_lossy().into_owned());
-                if let Err(e) = core::save_settings(&self.settings) {
-                    self.toast(e);
+        self.load_folder_with(dir, core::save_settings);
+    }
+
+    fn load_folder_with(&mut self, dir: PathBuf, save: impl FnOnce(&Settings) -> Result<(), String>) {
+        // 已登记的根文件夹：再次通过「打开文件夹」选择它时恢复其中全部已关闭项
+        if let Some(index) = self.folders.iter().position(|f| same_folder(&f.path, &dir)) {
+            let root = self.folders[index].path.clone();
+            let key = closed_key(&root);
+            if self.settings.closed_items.remove(&key).is_some() {
+                match core::scan_markdown(&root) {
+                    Ok(files) => {
+                        self.folders[index].files = files;
+                        if let Err(e) = save(&self.settings) {
+                            self.toast(e);
+                        }
+                    }
+                    Err(e) => self.toast(format!("扫描文件夹失败：{e}")),
                 }
+            } else {
+                self.toast("这个文件夹已经打开了");
+            }
+            return;
+        }
+
+        // 位于已登记根文件夹内部的目录：不重复登记为根，恢复覆盖该目录的关闭项
+        if let Some((index, rel, key)) = self.folders.iter().enumerate().find_map(|(i, f)| {
+            let rel = relative_inside(&f.path, &dir)?;
+            Some((i, rel, closed_key(&f.path)))
+        }) {
+            if unhide_closed_item(&mut self.settings.closed_items, &key, &rel) {
+                let root = self.folders[index].path.clone();
+                match scan_folder_filtered(&root, &self.settings.closed_items) {
+                    Ok(files) => {
+                        self.folders[index].files = files;
+                        if let Err(e) = save(&self.settings) {
+                            self.toast(e);
+                        }
+                        self.toast("已重新打开文件夹");
+                    }
+                    Err(e) => self.toast(format!("扫描文件夹失败：{e}")),
+                }
+            } else {
+                self.toast("这个文件夹已经打开了");
+            }
+            return;
+        }
+
+        // 外部文件夹：只登记为 library 的子级，不复制、不移动原文件
+        match scan_folder_filtered(&dir, &self.settings.closed_items) {
+            Ok(files) => {
+                self.folders.push(OpenFolder { path: dir, files });
+                if self.active_file.is_none() {
+                    self.reader_hint = SELECT_DOC_HINT.into();
+                }
+                self.update_image_roots();
+                self.save_open_folders(save);
             }
             Err(e) => self.toast(format!("扫描文件夹失败：{e}")),
         }
     }
 
+    fn save_open_folders(&mut self, save: impl FnOnce(&Settings) -> Result<(), String>) {
+        self.settings.open_folders = self
+            .folders
+            .iter()
+            .map(|f| f.path.to_string_lossy().into_owned())
+            .collect();
+        self.settings.last_folder = None;
+        if let Err(e) = save(&self.settings) {
+            self.toast(e);
+        }
+    }
+
     fn reset_reader(&mut self, hint: &str) {
+        self.active_root = None;
         self.active_file = None;
         self.doc_markdown.clear();
         self.doc_links.clear();
         self.doc_image_scheme.clear();
         self.doc_cache.link_hooks_clear();
         self.reader_hint = hint.to_string();
+        self.notes_scope = NotesScope::All;
+        self.clear_active_note();
     }
 
     fn close_file(&mut self) {
-        self.reset_reader("从左侧选择一篇文档开始阅读。");
+        if !self.flush_note_save() {
+            return;
+        }
+        let hint = if self.folders.is_empty() {
+            OPEN_FOLDER_HINT
+        } else {
+            SELECT_DOC_HINT
+        };
+        self.reset_reader(hint);
     }
 
-    fn close_folder(&mut self) {
-        self.close_folder_with(core::save_settings);
+    fn close_folder(&mut self, folder: &Path) {
+        self.close_folder_with(folder, core::save_settings);
     }
 
-    fn close_folder_with(&mut self, save: impl FnOnce(&Settings) -> Result<(), String>) {
-        self.folder = None;
-        self.files.clear();
+    fn close_folder_with(
+        &mut self,
+        folder: &Path,
+        save: impl FnOnce(&Settings) -> Result<(), String>,
+    ) {
+        let Some(index) = self
+            .folders
+            .iter()
+            .position(|f| same_folder(&f.path, folder))
+        else {
+            return;
+        };
+        let closes_active = self
+            .active_root
+            .as_deref()
+            .is_some_and(|root| same_folder(root, folder));
+        if closes_active && !self.flush_note_save() {
+            return;
+        }
+        let root_path = self.folders[index].path.clone();
+        self.folders.remove(index);
+        self.settings.closed_items.remove(&closed_key(&root_path));
+        if closes_active {
+            let hint = if self.folders.is_empty() {
+                OPEN_FOLDER_HINT
+            } else {
+                SELECT_DOC_HINT
+            };
+            self.reset_reader(hint);
+        } else if self.active_file.is_none() {
+            self.reader_hint = if self.folders.is_empty() {
+                OPEN_FOLDER_HINT
+            } else {
+                SELECT_DOC_HINT
+            }
+            .into();
+        }
         self.update_image_roots();
-        self.reset_reader("打开一个本地 Markdown 文件夹，从左侧选择文档开始阅读。");
-        self.settings.last_folder = None;
+        self.save_open_folders(save);
+    }
+
+    fn close_item(&mut self, root: &Path, rel: &str) {
+        self.close_item_with(root, rel, core::save_settings);
+    }
+
+    fn close_item_with(
+        &mut self,
+        root: &Path,
+        rel: &str,
+        save: impl FnOnce(&Settings) -> Result<(), String>,
+    ) {
+        if rel.is_empty() {
+            return;
+        }
+        let Some(index) = self
+            .folders
+            .iter()
+            .position(|f| same_folder(&f.path, root))
+        else {
+            return;
+        };
+        let root_path = self.folders[index].path.clone();
+        let hides_active = self
+            .active_root
+            .as_deref()
+            .is_some_and(|r| same_folder(r, &root_path))
+            && self
+                .active_file
+                .as_deref()
+                .is_some_and(|f| path_within(f, rel));
+        if hides_active && !self.flush_note_save() {
+            return;
+        }
+        let entry = self
+            .settings
+            .closed_items
+            .entry(closed_key(&root_path))
+            .or_default();
+        if !is_closed_path(entry, rel) {
+            entry.push(rel.to_string());
+        }
+        self.folders[index].files.retain(|f| !path_within(f, rel));
+        if hides_active {
+            self.reset_reader(SELECT_DOC_HINT);
+        }
         if let Err(e) = save(&self.settings) {
             self.toast(e);
         }
@@ -389,20 +579,20 @@ impl MyViewer {
     }
 
     fn drop_target_at(&self, pos: egui::Pos2) -> Option<DropTarget> {
-        if self.folder.is_none() {
+        if self.folders.is_empty() {
             return Some(DropTarget::DefaultLibrary);
         }
         if !self.settings.show_files {
             return None;
         }
-        drop_target_at(pos, &self.drop_zones, self.drop_root_rect).map(DropTarget::ImportDir)
+        drop_target_at(pos, &self.drop_zones)
     }
 
     fn finish_external_drop(&mut self, drop_pos: Option<egui::Pos2>, sources: Vec<PathBuf>) {
         if sources.is_empty() {
             return;
         }
-        let target = if self.folder.is_none() {
+        let target = if self.folders.is_empty() {
             Some(DropTarget::DefaultLibrary)
         } else {
             drop_pos.and_then(|pos| self.drop_target_at(pos))
@@ -411,7 +601,7 @@ impl MyViewer {
     }
 
     fn handle_external_drop(&mut self, target: Option<DropTarget>, sources: Vec<PathBuf>) {
-        let library_mode = self.folder.is_none();
+        let library_mode = self.folders.is_empty();
         let (folder, dest, dest_label) = match target {
             Some(DropTarget::DefaultLibrary) => {
                 let dir = match core::library_dir() {
@@ -423,13 +613,17 @@ impl MyViewer {
                 };
                 (dir, String::new(), "默认文档库".to_string())
             }
-            Some(DropTarget::ImportDir(dest)) => {
-                let Some(folder) = self.folder.clone() else {
+            Some(DropTarget::ImportDir { folder, dir }) => {
+                if !self.folders.iter().any(|f| f.path == folder) {
                     self.toast("请先打开文件夹后再拖入文件");
                     return;
+                }
+                let label = if dir.is_empty() {
+                    format!("{} 根目录", folder_name(&folder))
+                } else {
+                    format!("{} / {}", folder_name(&folder), dir)
                 };
-                let label = if dest.is_empty() { "根目录".to_string() } else { dest.clone() };
-                (folder, dest, label)
+                (folder, dir, label)
             }
             None => {
                 self.toast("请将文件拖到左侧文件树中的文件夹");
@@ -470,19 +664,23 @@ impl MyViewer {
             msg.push_str(&format!("（{}）", extras.join("，")));
         }
         if library_mode {
-            self.load_folder(folder);
-            if self.folder.is_some() {
+            self.load_folder(folder.clone());
+            if self.folders.iter().any(|f| f.path == folder) {
                 if let Some(first) = summary.imported.first() {
-                    self.open_file(first);
+                    self.open_file(&folder, first);
                 }
                 self.toast(msg);
             }
             return;
         }
-        match core::scan_markdown(&folder) {
+        match scan_folder_filtered(&folder, &self.settings.closed_items) {
             Ok(files) => {
-                self.files = files;
-                self.toast(msg);
+                if let Some(root) = self.folders.iter_mut().find(|f| f.path == folder) {
+                    root.files = files;
+                    self.toast(msg);
+                } else {
+                    self.toast("已复制文件，但对应文件夹已关闭");
+                }
             }
             Err(e) => self.toast(format!("已复制文件，但刷新文件列表失败：{e}")),
         }
@@ -534,8 +732,12 @@ impl MyViewer {
                                 .selectable(false),
                         );
                         let dest = match &drag.target {
-                            Some(DropTarget::ImportDir(dir)) if dir.is_empty() => "松开导入到根目录".to_string(),
-                            Some(DropTarget::ImportDir(dir)) => format!("松开导入到 {dir}"),
+                            Some(DropTarget::ImportDir { folder, dir }) if dir.is_empty() => {
+                                format!("松开导入到 {} 根目录", folder_name(folder))
+                            }
+                            Some(DropTarget::ImportDir { folder, dir }) => {
+                                format!("松开导入到 {} / {dir}", folder_name(folder))
+                            }
                             Some(DropTarget::DefaultLibrary) => "松开导入到默认文档库".to_string(),
                             None if !self.settings.show_files => "请先显示左侧文档栏".to_string(),
                             None => "拖到左侧文件树选择文件夹".to_string(),
@@ -553,13 +755,29 @@ impl MyViewer {
             });
     }
 
-    fn open_file(&mut self, rel: &str) {
-        let Some(folder) = self.folder.clone() else { return };
+    fn active_doc_key(&self) -> Option<String> {
+        let folder = self.active_root.as_ref()?;
+        let rel = self.active_file.as_deref()?;
+        Some(core::doc_key(folder, rel))
+    }
+
+    fn open_file(&mut self, folder: &Path, rel: &str) {
         match core::read_markdown(&folder.join(rel)) {
             Ok(text) => {
+                let same_doc = self.active_root.as_deref() == Some(folder)
+                    && self.active_file.as_deref() == Some(rel);
+                if !same_doc {
+                    // 文档上下文变更前先落盘当前笔记；失败则保持原文档与原笔记不动
+                    if !self.flush_note_save() {
+                        return;
+                    }
+                    self.clear_active_note();
+                    self.notes_scope = NotesScope::Doc;
+                }
+                self.active_root = Some(folder.to_path_buf());
                 self.active_file = Some(rel.to_string());
                 self.doc_links = core::extract_links(&text);
-                self.doc_image_scheme = core::doc_image_scheme(&folder, rel);
+                self.doc_image_scheme = core::doc_image_scheme(folder, rel);
                 self.doc_markdown = text;
                 self.doc_cache.link_hooks_clear();
             }
@@ -574,10 +792,16 @@ impl MyViewer {
             }
             return;
         }
+        let Some(root) = self.active_root.clone() else { return };
         let Some(doc) = self.active_file.clone() else { return };
         let Some(rel) = core::resolve_doc_link(&doc, &href) else { return };
-        if self.files.iter().any(|f| f == &rel) {
-            self.open_file(&rel);
+        let exists = self
+            .folders
+            .iter()
+            .find(|f| f.path == root)
+            .is_some_and(|f| f.files.iter().any(|f| f == &rel));
+        if exists {
+            self.open_file(&root, &rel);
         } else {
             let raw = href.split(['#', '?']).next().unwrap_or(&href);
             self.toast(format!("未找到文档：{}", core::percent_decode(raw)));
@@ -620,6 +844,66 @@ impl MyViewer {
         }
     }
 
+    fn clear_active_note(&mut self) {
+        self.save_due = None;
+        self.note_dirty = false;
+        self.active_note = None;
+        self.note_content.clear();
+        self.note_mode = NoteMode::Edit;
+        self.note_status.clear();
+        self.focus_editor = false;
+    }
+
+    fn set_note_binding(&mut self, note_id: &str, doc_key: Option<String>) -> bool {
+        let mut next = self.note_bindings.clone();
+        match doc_key {
+            Some(key) => {
+                next.insert(note_id.to_string(), key);
+            }
+            None => {
+                next.remove(note_id);
+            }
+        }
+        if next == self.note_bindings {
+            return true;
+        }
+        let Some(path) = self.note_bindings_path.clone() else {
+            self.toast("无法定位应用数据目录，笔记绑定功能不可用");
+            return false;
+        };
+        if let Err(e) = core::save_note_bindings(&path, &next) {
+            self.toast(e);
+            return false;
+        }
+        self.note_bindings = next;
+        true
+    }
+
+    fn bind_active_note_to_current_doc(&mut self) {
+        let Some(note) = self.active_note.clone() else { return };
+        let Some(key) = self.active_doc_key() else { return };
+        if !self.flush_note_save() {
+            return;
+        }
+        if self.set_note_binding(&note.id, Some(key)) {
+            self.toast("已关联到当前文档");
+        }
+    }
+
+    fn unbind_active_note(&mut self) {
+        let Some(note) = self.active_note.clone() else { return };
+        if !self.flush_note_save() {
+            return;
+        }
+        if !self.set_note_binding(&note.id, None) {
+            return;
+        }
+        if self.notes_scope == NotesScope::Doc {
+            self.clear_active_note();
+        }
+        self.toast("已取消关联");
+    }
+
     fn new_note(&mut self) {
         if !self.flush_note_save() {
             return;
@@ -630,6 +914,12 @@ impl MyViewer {
         };
         match core::create_note_in(&dir) {
             Ok(meta) => {
+                if let Some(key) = self.active_doc_key() {
+                    if !self.set_note_binding(&meta.id, Some(key)) {
+                        let _ = core::delete_note_in(&dir, &meta.id);
+                        return;
+                    }
+                }
                 self.notes.insert(0, meta.clone());
                 self.active_note = Some(meta);
                 self.note_content.clear();
@@ -669,12 +959,18 @@ impl MyViewer {
         let Some(dir) = self.notes_dir.clone() else { return };
         match core::delete_note_in(&dir, &note.id) {
             Ok(()) => {
-                self.save_due = None;
-                self.note_dirty = false;
+                self.clear_active_note();
                 self.notes.retain(|n| n.id != note.id);
-                self.active_note = None;
-                self.note_content.clear();
-                self.note_status.clear();
+                if self.note_bindings.contains_key(&note.id) {
+                    self.note_bindings.remove(&note.id);
+                    let saved = match &self.note_bindings_path {
+                        Some(path) => core::save_note_bindings(path, &self.note_bindings),
+                        None => Err("无法定位应用数据目录，笔记绑定功能不可用".into()),
+                    };
+                    if let Err(e) = saved {
+                        self.toast(format!("笔记已删除，但清理绑定失败：{e}"));
+                    }
+                }
             }
             Err(e) => self.toast(e),
         }
@@ -741,16 +1037,29 @@ impl MyViewer {
                         }
                         ui.add_space(6.0);
 
-                        let path_text = match &self.folder {
-                            Some(f) => f.to_string_lossy().into_owned(),
-                            None => "尚未打开文件夹".to_string(),
+                        let (path_text, path_tip) = if self.folders.is_empty() {
+                            (
+                                "尚未打开文件夹".to_string(),
+                                "尚未打开文件夹".to_string(),
+                            )
+                        } else if self.folders.len() == 1 {
+                            let path = self.folders[0].path.to_string_lossy().into_owned();
+                            (path.clone(), path)
+                        } else {
+                            let list = self
+                                .folders
+                                .iter()
+                                .map(|f| f.path.to_string_lossy().into_owned())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            (format!("已打开 {} 个文件夹", self.folders.len()), list)
                         };
-                        let color = if self.folder.is_some() { p.muted } else { p.faint };
+                        let color = if self.folders.is_empty() { p.faint } else { p.muted };
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             let label = egui::Label::new(RichText::new(&path_text).size(12.5).color(color))
                                 .truncate()
                                 .selectable(false);
-                            ui.add(label).on_hover_text(&path_text);
+                            ui.add(label).on_hover_text(&path_tip);
                         });
                     });
                 });
@@ -759,48 +1068,22 @@ impl MyViewer {
 
     fn files_panel(&mut self, ui: &mut Ui, p: &Palette, width: f32) {
         let drag_target = self.drag_preview.as_ref().and_then(|d| d.target.clone());
-        let drag_dir = match drag_target.as_ref() {
-            Some(DropTarget::ImportDir(dir)) => Some(dir.as_str()),
-            _ => None,
-        };
-        let outline_root = matches!(&drag_target, Some(DropTarget::ImportDir(dir)) if dir.is_empty())
-            || matches!(drag_target, Some(DropTarget::DefaultLibrary));
+        let default_library = core::default_library_path().ok();
         let mut drop_zones: Vec<DropZone> = Vec::new();
-        let mut drop_root_rect: Option<egui::Rect> = None;
+        let mut clicked: Option<(PathBuf, String)> = None;
+        let mut close_root: Option<PathBuf> = None;
+        let mut close_item: Option<(PathBuf, String)> = None;
         egui::Panel::left("files")
             .exact_size(width)
             .resizable(false)
             .frame(egui::Frame::new().fill(p.surface))
             .show_inside(ui, |ui| {
-                let mut close_folder_clicked = false;
                 egui::Frame::new()
                     .inner_margin(Margin { left: 14, right: 14, top: 12, bottom: 8 })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("文档").size(12.0).color(p.muted));
-                            if self.folder.is_some() {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let btn = egui::Button::new(
-                                        RichText::new("关闭文件夹").size(12.0).color(p.muted),
-                                    )
-                                    .frame(false)
-                                    .min_size(egui::vec2(0.0, 22.0));
-                                    if ui
-                                        .add(btn)
-                                        .on_hover_text("关闭当前文件夹（不删除磁盘文件）")
-                                        .clicked()
-                                    {
-                                        close_folder_clicked = true;
-                                    }
-                                });
-                            }
-                        });
+                        ui.label(RichText::new("文档").size(12.0).color(p.muted));
                     });
-                if close_folder_clicked {
-                    self.close_folder();
-                    ui.ctx().request_repaint();
-                }
 
                 egui::Frame::new()
                     .inner_margin(Margin { left: 8, right: 8, top: 2, bottom: 10 })
@@ -810,54 +1093,51 @@ impl MyViewer {
                             egui::vec2(ui.available_width(), h),
                             Layout::top_down(Align::LEFT),
                             |ui| {
-                                let root_rect = ui.max_rect();
-                                drop_root_rect = Some(root_rect);
+                                let viewport_rect = ui.max_rect();
                                 ScrollArea::vertical()
                                     .id_salt("files_list")
                                     .max_height(h)
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
-                                        let mut clicked: Option<String> = None;
-                                        if self.folder.is_none() {
-                                            ui.add_space(4.0);
-                                            ui.label(RichText::new("尚未打开文件夹").size(12.5).color(p.faint));
-                                        } else if self.files.is_empty() {
-                                            ui.add_space(4.0);
-                                            ui.label(
-                                                RichText::new("这个文件夹里没有 Markdown 文件")
-                                                    .size(12.5)
-                                                    .color(p.faint),
-                                            );
-                                        } else {
-                                            let tree = build_file_tree(&self.files);
-                                            show_file_tree(
-                                                ui,
-                                                p,
-                                                &tree,
-                                                self.active_file.as_deref(),
-                                                &mut clicked,
-                                                &mut drop_zones,
-                                                drag_dir,
-                                            );
-                                        }
-                                        if let Some(rel) = clicked {
-                                            self.open_file(&rel);
+                                        show_library_root(
+                                            ui,
+                                            p,
+                                            &self.folders,
+                                            default_library.as_deref(),
+                                            self.active_root.as_deref(),
+                                            self.active_file.as_deref(),
+                                            &mut clicked,
+                                            &mut close_root,
+                                            &mut close_item,
+                                            &mut drop_zones,
+                                            drag_target.as_ref(),
+                                        );
+                                        // 只有一个文件夹时保留「拖到文件树空白处 → 根目录」的旧行为
+                                        if self.folders.len() == 1 {
+                                            drop_zones.push(DropZone {
+                                                rect: viewport_rect,
+                                                folder: self.folders[0].path.clone(),
+                                                dir: String::new(),
+                                            });
                                         }
                                     });
-                                if outline_root {
-                                    ui.painter().rect_stroke(
-                                        root_rect.shrink(2.0),
-                                        6.0,
-                                        Stroke::new(1.5_f32, p.accent),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
                             },
                         );
                     });
             });
         self.drop_zones = drop_zones;
-        self.drop_root_rect = drop_root_rect;
+        if let Some((folder, rel)) = clicked {
+            self.open_file(&folder, &rel);
+            ui.ctx().request_repaint();
+        }
+        if let Some(root) = close_root {
+            self.close_folder(&root);
+            ui.ctx().request_repaint();
+        }
+        if let Some((root, rel)) = close_item {
+            self.close_item(&root, &rel);
+            ui.ctx().request_repaint();
+        }
     }
 
     fn reader_panel(&mut self, ui: &mut Ui, p: &Palette, m: LayoutMetrics) {
@@ -979,6 +1259,7 @@ impl MyViewer {
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(p.surface))
             .show_inside(ui, |ui| {
+                let active_rel = self.active_file.clone();
                 egui::Frame::new()
                     .inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 8 })
                     .show(ui, |ui| {
@@ -995,7 +1276,60 @@ impl MyViewer {
                                 }
                             });
                         });
+                        if let Some(rel) = &active_rel {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                egui::Frame::new()
+                                    .fill(p.surface_2)
+                                    .corner_radius(6)
+                                    .inner_margin(Margin::same(2))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        if seg_button(ui, p, "本文档", self.notes_scope == NotesScope::Doc).clicked() {
+                                            self.notes_scope = NotesScope::Doc;
+                                        }
+                                        if seg_button(ui, p, "全部", self.notes_scope == NotesScope::All).clicked() {
+                                            self.notes_scope = NotesScope::All;
+                                        }
+                                    });
+                            });
+                            ui.add_space(3.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("当前文档：{rel}")).size(11.0).color(p.faint),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            )
+                            .on_hover_text(rel);
+                        }
                     });
+
+                let doc_key = self.active_doc_key();
+                let mut scope = if doc_key.is_some() {
+                    self.notes_scope
+                } else {
+                    NotesScope::All
+                };
+                // 切回本文档时，当前编辑的笔记若不属于该文档则先保存并退出编辑；
+                // 保存失败就退回全部视图，避免未保存的内容被隐藏
+                if scope == NotesScope::Doc {
+                    if let Some(key) = doc_key.as_deref() {
+                        let visible_active = self.active_note.as_ref().is_some_and(|n| {
+                            self.note_bindings.get(&n.id).is_some_and(|d| d == key)
+                        });
+                        if self.active_note.is_some() && !visible_active {
+                            if self.flush_note_save() {
+                                self.clear_active_note();
+                            } else {
+                                self.notes_scope = NotesScope::All;
+                                scope = NotesScope::All;
+                            }
+                        }
+                    }
+                }
+                let visible_notes =
+                    notes_for_scope(&self.notes, &self.note_bindings, doc_key.as_deref(), scope);
 
                 let editing = self.active_note.is_some();
                 let list_max_h = if editing {
@@ -1013,22 +1347,30 @@ impl MyViewer {
                             .max_height(list_max_h)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                if self.notes.is_empty() {
+                                if visible_notes.is_empty() {
                                     ui.add_space(4.0);
+                                    let empty = if scope == NotesScope::Doc {
+                                        "这篇文档还没有关联笔记，点击右上角「新建」记一条。"
+                                    } else {
+                                        "还没有笔记，点击右上角「新建」随手记一条。"
+                                    };
                                     ui.add(
-                                        egui::Label::new(
-                                            RichText::new("还没有笔记，点击右上角「新建」随手记一条。")
-                                                .size(12.5)
-                                                .color(p.faint),
-                                        )
-                                        .wrap(),
+                                        egui::Label::new(RichText::new(empty).size(12.5).color(p.faint))
+                                            .wrap(),
                                     );
                                 } else {
                                     ui.spacing_mut().item_spacing.y = 2.0;
-                                    for n in &self.notes {
+                                    for n in &visible_notes {
                                         let active =
                                             self.active_note.as_ref().is_some_and(|a| a.id == n.id);
-                                        if note_item(ui, p, n, active).clicked() {
+                                        let badge = if scope == NotesScope::All {
+                                            self.note_bindings.get(&n.id).map(|key| {
+                                                format!("关联：{}", bound_doc_name(key))
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                        if note_item(ui, p, n, active, badge.as_deref()).clicked() {
                                             clicked = Some(n.id.clone());
                                         }
                                     }
@@ -1159,6 +1501,29 @@ impl MyViewer {
     }
 
     fn note_toolbar(&mut self, ui: &mut Ui, p: &Palette) {
+        #[derive(Clone, Copy)]
+        enum BindAction {
+            Bind,
+            Unbind,
+        }
+        let doc_key = self.active_doc_key();
+        let active_id = self.active_note.as_ref().map(|n| n.id.clone());
+        let active_binding = active_id
+            .as_ref()
+            .and_then(|id| self.note_bindings.get(id).cloned());
+        let bound_current =
+            matches!((&active_binding, &doc_key), (Some(bound), Some(key)) if bound == key);
+        let current_info = if bound_current {
+            format!(
+                "已关联到：{}",
+                self.active_file.as_deref().unwrap_or("当前文档")
+            )
+        } else if let Some(bound) = &active_binding {
+            format!("已关联到：{}", bound_doc_name(bound))
+        } else {
+            "未关联文档".to_string()
+        };
+        let mut bind_action: Option<BindAction> = None;
         egui::Frame::new()
             .inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 8 })
             .show(ui, |ui| {
@@ -1193,7 +1558,51 @@ impl MyViewer {
                         }
                     });
                 });
+                if doc_key.is_some() && active_id.is_some() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().button_padding = egui::vec2(6.0, 1.0);
+                            let (label, action) = if bound_current {
+                                ("取消关联", BindAction::Unbind)
+                            } else if active_binding.is_some() {
+                                ("改绑到本文档", BindAction::Bind)
+                            } else {
+                                ("关联到本文档", BindAction::Bind)
+                            };
+                            let color = if bound_current { p.muted } else { p.accent };
+                            let btn = egui::Button::new(RichText::new(label).size(11.5).color(color))
+                                .frame(false)
+                                .min_size(egui::vec2(0.0, 20.0));
+                            if ui
+                                .add(btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                bind_action = Some(action);
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let label = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&current_info).size(11.0).color(p.faint),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                                if let Some(bound) = &active_binding {
+                                    label.on_hover_text(bound);
+                                }
+                            });
+                        });
+                    });
+                }
             });
+        if let Some(action) = bind_action {
+            match action {
+                BindAction::Bind => self.bind_active_note_to_current_doc(),
+                BindAction::Unbind => self.unbind_active_note(),
+            }
+        }
     }
 
     fn note_editor(&mut self, ui: &mut Ui, p: &Palette) {
@@ -1367,7 +1776,6 @@ impl egui_software_backend::App for MyViewer {
             self.files_panel(ui, &p, m.left_width);
         } else {
             self.drop_zones.clear();
-            self.drop_root_rect = None;
         }
         let notes_rect = if self.settings.show_notes {
             Some(self.notes_panel(ui, &p, notes_width))
@@ -1405,18 +1813,19 @@ impl egui_software_backend::App for MyViewer {
 
 // ---------- 纯函数与小部件 ----------
 
-/// 文件树一行的外部拖入命中区；`dir` 是松手后导入的目标相对目录，空串表示根目录。
+/// 文件树一行的外部拖入命中区；`folder` 是所属根文件夹，`dir` 是松手后导入的目标相对目录（空串表示根目录）。
 #[derive(Debug, Clone, PartialEq)]
 struct DropZone {
     rect: egui::Rect,
+    folder: PathBuf,
     dir: String,
 }
 
-/// 外部拖入松手后的目标：已打开文件夹时导入到指定相对目录，
+/// 外部拖入松手后的目标：已打开文件夹时导入到指定根的相对目录，
 /// 未打开文件夹时导入到应用数据目录下的默认文档库。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DropTarget {
-    ImportDir(String),
+    ImportDir { folder: PathBuf, dir: String },
     DefaultLibrary,
 }
 
@@ -1433,17 +1842,104 @@ fn parent_rel_dir(rel: &str) -> &str {
     rel.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
-fn drop_target_at(
-    pos: egui::Pos2,
-    zones: &[DropZone],
-    root_rect: Option<egui::Rect>,
-) -> Option<String> {
+fn drop_target_at(pos: egui::Pos2, zones: &[DropZone]) -> Option<DropTarget> {
     for zone in zones {
         if zone.rect.expand2(egui::vec2(0.0, 1.0)).contains(pos) {
-            return Some(zone.dir.clone());
+            return Some(DropTarget::ImportDir {
+                folder: zone.folder.clone(),
+                dir: zone.dir.clone(),
+            });
         }
     }
-    root_rect.filter(|r| r.contains(pos)).map(|_| String::new())
+    None
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn closed_key(root: &Path) -> String {
+    root.to_string_lossy().into_owned()
+}
+
+/// `rel` 等于 `closed` 或位于该已关闭目录之下。
+fn path_within(rel: &str, closed: &str) -> bool {
+    rel == closed
+        || rel
+            .strip_prefix(closed)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_closed_path(closed: &[String], rel: &str) -> bool {
+    closed.iter().any(|c| path_within(rel, c))
+}
+
+fn scan_folder_filtered(
+    dir: &Path,
+    closed: &BTreeMap<String, Vec<String>>,
+) -> std::io::Result<Vec<String>> {
+    let mut files = core::scan_markdown(dir)?;
+    if let Some(list) = closed.get(&closed_key(dir)) {
+        files.retain(|rel| !is_closed_path(list, rel));
+    }
+    Ok(files)
+}
+
+/// `path` 位于 `root` 内部时返回以 `/` 分隔的相对路径（不含 root 自身）。
+fn relative_inside(root: &Path, path: &Path) -> Option<String> {
+    let root = std::fs::canonicalize(root).ok()?;
+    let path = std::fs::canonicalize(path).ok()?;
+    let rel = path.strip_prefix(&root).ok()?;
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    Some(
+        rel.components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
+/// 取消覆盖 `rel` 的关闭项；返回是否有变化。
+fn unhide_closed_item(
+    closed: &mut BTreeMap<String, Vec<String>>,
+    key: &str,
+    rel: &str,
+) -> bool {
+    let Some(list) = closed.get_mut(key) else {
+        return false;
+    };
+    let before = list.len();
+    list.retain(|c| !path_within(rel, c));
+    let changed = list.len() != before;
+    if list.is_empty() {
+        closed.remove(key);
+    }
+    changed
+}
+
+fn folder_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+fn take_saved_folders(settings: &mut Settings) -> Vec<String> {
+    let folders = if !settings.open_folders.is_empty() {
+        std::mem::take(&mut settings.open_folders)
+    } else {
+        settings.last_folder.take().into_iter().collect()
+    };
+    settings.last_folder = None;
+    folders
 }
 
 #[cfg(target_os = "windows")]
@@ -1565,43 +2061,260 @@ fn build_file_tree(files: &[String]) -> Vec<FileNode> {
     tree
 }
 
+fn is_default_library_folder(folder: &OpenFolder, default_library: Option<&Path>) -> bool {
+    default_library.is_some_and(|library| same_folder(&folder.path, library))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_library_root(
+    ui: &mut Ui,
+    p: &Palette,
+    folders: &[OpenFolder],
+    default_library: Option<&Path>,
+    active_root: Option<&Path>,
+    active_file: Option<&str>,
+    clicked: &mut Option<(PathBuf, String)>,
+    close_root: &mut Option<PathBuf>,
+    close_item: &mut Option<(PathBuf, String)>,
+    zones: &mut Vec<DropZone>,
+    drag_target: Option<&DropTarget>,
+) {
+    let row_width = ui.available_width();
+    let response = egui::CollapsingHeader::new(
+        RichText::new("library")
+            .size(13.0)
+            .color(p.text)
+            .strong(),
+    )
+    .id_salt("library_root")
+    .default_open(true)
+    .show(ui, |ui| {
+        if folders.is_empty() {
+            ui.add_space(2.0);
+            ui.label(RichText::new("尚未打开文件夹").size(12.5).color(p.faint));
+            return;
+        }
+        for (index, folder) in folders.iter().enumerate() {
+            if index > 0 {
+                ui.add_space(4.0);
+                let y = ui.cursor().top();
+                ui.painter()
+                    .hline(ui.max_rect().x_range(), y, Stroke::new(1.0_f32, p.border));
+                ui.add_space(4.0);
+            }
+            if is_default_library_folder(folder, default_library) {
+                show_folder_contents(
+                    ui,
+                    p,
+                    folder,
+                    active_root,
+                    active_file,
+                    clicked,
+                    close_item,
+                    zones,
+                    drag_target,
+                );
+            } else {
+                show_folder_root(
+                    ui,
+                    p,
+                    folder,
+                    active_root,
+                    active_file,
+                    clicked,
+                    close_root,
+                    close_item,
+                    zones,
+                    drag_target,
+                );
+            }
+        }
+    });
+    let library_root = folders
+        .iter()
+        .find(|f| is_default_library_folder(f, default_library));
+    if let Some(folder) = library_root {
+        let rect = response.header_response.rect;
+        let row_rect = egui::Rect::from_min_size(rect.min, egui::vec2(row_width, rect.height()));
+        zones.push(DropZone {
+            rect: row_rect,
+            folder: folder.path.clone(),
+            dir: String::new(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_folder_contents(
+    ui: &mut Ui,
+    p: &Palette,
+    folder: &OpenFolder,
+    active_root: Option<&Path>,
+    active_file: Option<&str>,
+    clicked: &mut Option<(PathBuf, String)>,
+    close_item: &mut Option<(PathBuf, String)>,
+    zones: &mut Vec<DropZone>,
+    drag_target: Option<&DropTarget>,
+) {
+    let root = folder.path.as_path();
+    if folder.files.is_empty() {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("没有可显示的 Markdown 文件")
+                .size(12.0)
+                .color(p.faint),
+        );
+    } else {
+        let tree = build_file_tree(&folder.files);
+        show_file_tree(
+            ui,
+            p,
+            root,
+            &tree,
+            active_root,
+            active_file,
+            clicked,
+            close_item,
+            zones,
+            drag_target,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_folder_root(
+    ui: &mut Ui,
+    p: &Palette,
+    folder: &OpenFolder,
+    active_root: Option<&Path>,
+    active_file: Option<&str>,
+    clicked: &mut Option<(PathBuf, String)>,
+    close_root: &mut Option<PathBuf>,
+    close_item: &mut Option<(PathBuf, String)>,
+    zones: &mut Vec<DropZone>,
+    drag_target: Option<&DropTarget>,
+) {
+    let root = folder.path.as_path();
+    let target = matches!(
+        drag_target,
+        Some(DropTarget::ImportDir { folder: target_root, dir })
+            if target_root.as_path() == root && dir.is_empty()
+    );
+    let color = if target { p.accent } else { p.text };
+    let row_width = ui.available_width();
+    let section_top = ui.cursor().top();
+    let response = egui::CollapsingHeader::new(
+        RichText::new(folder_name(root))
+            .size(13.0)
+            .color(color)
+            .strong(),
+    )
+    .id_salt(("root", root.as_os_str()))
+    .default_open(true)
+    .show(ui, |ui| {
+        show_folder_contents(
+            ui,
+            p,
+            folder,
+            active_root,
+            active_file,
+            clicked,
+            close_item,
+            zones,
+            drag_target,
+        );
+    });
+    let rect = response.header_response.rect;
+    let row_rect = egui::Rect::from_min_size(rect.min, egui::vec2(row_width, rect.height()));
+    let path_tip = format!("{}\n右键可关闭此文件夹", root.to_string_lossy());
+    let header = response.header_response.on_hover_text(path_tip);
+    header.context_menu(|ui| {
+        if ui.button("关闭此文件夹").clicked() {
+            *close_root = Some(folder.path.clone());
+            ui.close();
+        }
+    });
+    zones.push(DropZone {
+        rect: row_rect,
+        folder: folder.path.clone(),
+        dir: String::new(),
+    });
+    if target {
+        ui.painter().hline(
+            row_rect.x_range(),
+            row_rect.bottom() + 1.0,
+            Stroke::new(2.0_f32, p.accent),
+        );
+    }
+    let section_bottom = ui.cursor().top();
+    if section_bottom > section_top {
+        zones.push(DropZone {
+            rect: egui::Rect::from_min_max(
+                egui::pos2(ui.max_rect().left(), section_top),
+                egui::pos2(ui.max_rect().right(), section_bottom),
+            ),
+            folder: folder.path.clone(),
+            dir: String::new(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn show_file_tree(
     ui: &mut Ui,
     p: &Palette,
+    root: &Path,
     nodes: &[FileNode],
+    active_root: Option<&Path>,
     active_file: Option<&str>,
-    clicked: &mut Option<String>,
+    clicked: &mut Option<(PathBuf, String)>,
+    close_item: &mut Option<(PathBuf, String)>,
     zones: &mut Vec<DropZone>,
-    drag_target: Option<&str>,
+    drag_target: Option<&DropTarget>,
 ) {
     ui.spacing_mut().item_spacing.y = 2.0;
     for node in nodes {
         match node {
             FileNode::File { name, rel } => {
-                let active = active_file == Some(rel.as_str());
+                let active =
+                    active_root == Some(root) && active_file == Some(rel.as_str());
                 let resp = list_item(ui, p, name, active, Some(rel), 0.0);
+                resp.context_menu(|ui| {
+                    if ui.button("关闭此文件").clicked() {
+                        *close_item = Some((root.to_path_buf(), rel.clone()));
+                        ui.close();
+                    }
+                });
                 zones.push(DropZone {
                     rect: resp.rect,
+                    folder: root.to_path_buf(),
                     dir: parent_rel_dir(rel).to_string(),
                 });
                 if resp.clicked() {
-                    *clicked = Some(rel.clone());
+                    *clicked = Some((root.to_path_buf(), rel.clone()));
                 }
             }
             FileNode::Dir { name, path, children } => {
-                let target = drag_target == Some(path.as_str());
+                let target = matches!(
+                    drag_target,
+                    Some(DropTarget::ImportDir { folder: target_root, dir })
+                        if target_root.as_path() == root && dir == path
+                );
                 let color = if target { p.accent } else { p.muted };
                 let row_width = ui.available_width();
                 let response = egui::CollapsingHeader::new(RichText::new(name).size(12.0).color(color))
-                    .id_salt(("dir", path.as_str()))
+                    .id_salt(("dir", root.as_os_str(), path.as_str()))
                     .default_open(true)
                     .show(ui, |ui| {
                         show_file_tree(
                             ui,
                             p,
+                            root,
                             children,
+                            active_root,
                             active_file,
                             clicked,
+                            close_item,
                             zones,
                             drag_target,
                         );
@@ -1609,8 +2322,16 @@ fn show_file_tree(
                 let rect = response.header_response.rect;
                 // 折叠头只占文字宽度，拖入命中与高亮下划线按整行计算
                 let row_rect = egui::Rect::from_min_size(rect.min, egui::vec2(row_width, rect.height()));
+                let header = response.header_response.on_hover_text(format!("{path}\n右键可关闭此文件夹"));
+                header.context_menu(|ui| {
+                    if ui.button("关闭此文件夹").clicked() {
+                        *close_item = Some((root.to_path_buf(), path.clone()));
+                        ui.close();
+                    }
+                });
                 zones.push(DropZone {
                     rect: row_rect,
+                    folder: root.to_path_buf(),
                     dir: path.clone(),
                 });
                 if target {
@@ -1659,9 +2380,41 @@ fn list_item(
     }
 }
 
-fn note_item(ui: &mut Ui, p: &Palette, note: &NoteMeta, active: bool) -> egui::Response {
+fn notes_for_scope(
+    notes: &[NoteMeta],
+    bindings: &core::NoteBindings,
+    doc_key: Option<&str>,
+    scope: NotesScope,
+) -> Vec<NoteMeta> {
+    match (scope, doc_key) {
+        (NotesScope::Doc, Some(key)) => notes
+            .iter()
+            .filter(|n| bindings.get(&n.id).is_some_and(|d| d == key))
+            .cloned()
+            .collect(),
+        _ => notes.to_vec(),
+    }
+}
+
+fn bound_doc_name(key: &str) -> String {
+    let name = key.rsplit('/').next().unwrap_or(key);
+    if std::path::Path::new(key).is_file() {
+        name.to_string()
+    } else {
+        format!("{name}（已失效）")
+    }
+}
+
+fn note_item(
+    ui: &mut Ui,
+    p: &Palette,
+    note: &NoteMeta,
+    active: bool,
+    badge: Option<&str>,
+) -> egui::Response {
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::click());
+    let height = if badge.is_some() { 40.0 } else { 28.0 };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if active {
         ui.painter().rect_filled(rect, 6.0, p.accent_soft);
@@ -1677,28 +2430,66 @@ fn note_item(ui: &mut Ui, p: &Palette, note: &NoteMeta, active: bool) -> egui::R
             .unwrap_or(0),
     );
     let text_rect = rect.shrink2(egui::vec2(8.0, 0.0));
-    let mut child = ui.new_child(
-        UiBuilder::new()
-            .max_rect(text_rect)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    child.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if !time.is_empty() {
-            ui.add(
-                egui::Label::new(RichText::new(&time).size(11.0).color(p.faint))
-                    .selectable(false),
-            );
-            ui.add_space(6.0);
-        }
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(&note.title).size(13.5).color(color))
-                    .truncate()
-                    .selectable(false),
-            );
+    if let Some(badge) = badge {
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(text_rect)
+                .layout(Layout::top_down(Align::LEFT)),
+        );
+        child.spacing_mut().item_spacing.y = 0.0;
+        child.add_space(4.0);
+        child.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !time.is_empty() {
+                    ui.add(
+                        egui::Label::new(RichText::new(&time).size(11.0).color(p.faint))
+                            .selectable(false),
+                    );
+                    ui.add_space(6.0);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&note.title).size(13.5).color(color))
+                            .truncate()
+                            .selectable(false),
+                    );
+                });
+            });
         });
-    });
-    resp.on_hover_text(&note.title)
+        child.add_space(1.0);
+        child.add(
+            egui::Label::new(RichText::new(badge).size(10.5).color(p.faint))
+                .truncate()
+                .selectable(false),
+        );
+    } else {
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(text_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        child.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !time.is_empty() {
+                ui.add(
+                    egui::Label::new(RichText::new(&time).size(11.0).color(p.faint))
+                        .selectable(false),
+                );
+                ui.add_space(6.0);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(&note.title).size(13.5).color(color))
+                        .truncate()
+                        .selectable(false),
+                );
+            });
+        });
+    }
+    let tip = match badge {
+        Some(badge) => format!("{} · {}", note.title, badge),
+        None => note.title.clone(),
+    };
+    resp.on_hover_text(tip)
 }
 
 fn panel_toggle_button(
@@ -1739,6 +2530,7 @@ mod tests {
     use super::*;
 
     fn test_app(notes_dir: PathBuf) -> MyViewer {
+        let note_bindings_path = notes_dir.join("note_bindings.json");
         MyViewer {
             notes_dir: Some(notes_dir),
             settings: Settings::default(),
@@ -1747,8 +2539,8 @@ mod tests {
             theme: Theme::Light,
             applied_theme: Some(Theme::Light),
             image_loader: Arc::new(ImageLoader::default()),
-            folder: None,
-            files: Vec::new(),
+            folders: Vec::new(),
+            active_root: None,
             active_file: None,
             doc_markdown: String::new(),
             doc_links: Vec::new(),
@@ -1756,6 +2548,9 @@ mod tests {
             reader_hint: String::new(),
             doc_cache: CommonMarkCache::default(),
             notes: Vec::new(),
+            note_bindings: core::NoteBindings::new(),
+            note_bindings_path: Some(note_bindings_path),
+            notes_scope: NotesScope::All,
             active_note: None,
             note_content: String::new(),
             note_mode: NoteMode::Edit,
@@ -1766,10 +2561,16 @@ mod tests {
             confirm_delete: None,
             note_cache: CommonMarkCache::default(),
             drop_zones: Vec::new(),
-            drop_root_rect: None,
             drag_preview: None,
             toast: None,
         }
+    }
+
+    fn open_root(app: &mut MyViewer, path: &Path, files: &[&str]) {
+        app.folders.push(OpenFolder {
+            path: path.to_path_buf(),
+            files: files.iter().map(|f| (*f).to_string()).collect(),
+        });
     }
 
     #[test]
@@ -1822,6 +2623,206 @@ mod tests {
         assert!(!app.note_dirty);
         assert_eq!(app.note_status, "已保存");
         assert_eq!(core::read_note_in(&dir, &a.id).unwrap(), "未保存的新内容");
+    }
+
+    #[test]
+    fn notes_for_scope_filters_by_document_and_keeps_all() {
+        let meta = |id: &str| NoteMeta {
+            id: id.into(),
+            title: id.into(),
+            updated_at: 1,
+        };
+        let notes = vec![meta("a.md"), meta("b.md"), meta("c.md")];
+        let mut bindings = core::NoteBindings::new();
+        bindings.insert("a.md".into(), "D:/docs/a.md".into());
+        bindings.insert("b.md".into(), "D:/docs/b.md".into());
+        let doc = Some("D:/docs/a.md");
+        let filtered = notes_for_scope(&notes, &bindings, doc, NotesScope::Doc);
+        assert_eq!(
+            filtered.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            vec!["a.md"]
+        );
+        let all = notes_for_scope(&notes, &bindings, doc, NotesScope::All);
+        assert_eq!(all.len(), 3);
+        // 未打开文档时即使视图标记为 Doc 也回退全部
+        assert_eq!(notes_for_scope(&notes, &bindings, None, NotesScope::Doc).len(), 3);
+        // 失效/未绑定的文档 key 不匹配任何笔记
+        assert!(notes_for_scope(&notes, &bindings, Some("D:/docs/missing.md"), NotesScope::Doc).is_empty());
+        assert!(bound_doc_name("D:/docs/missing.md").ends_with("（已失效）"));
+    }
+
+    #[test]
+    fn opening_document_binds_new_note_and_switch_filters_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes_dir = tmp.path().join("notes");
+        let docs_dir = tmp.path().join("docs");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        std::fs::write(docs_dir.join("a.md"), "# A").unwrap();
+        std::fs::write(docs_dir.join("b.md"), "# B").unwrap();
+        let mut app = test_app(notes_dir.clone());
+        open_root(&mut app, &docs_dir, &["a.md", "b.md"]);
+
+        app.open_file(&docs_dir, "a.md");
+        assert_eq!(app.notes_scope, NotesScope::Doc);
+        app.new_note();
+        let first = app.active_note.clone().unwrap();
+        let key_a = core::doc_key(&docs_dir, "a.md");
+        assert_eq!(bound_doc_name(&key_a), "a.md");
+        assert_eq!(
+            app.note_bindings.get(&first.id).map(String::as_str),
+            Some(key_a.as_str())
+        );
+        // 绑定立即落盘
+        assert_eq!(
+            core::load_note_bindings(&notes_dir.join("note_bindings.json")),
+            app.note_bindings
+        );
+        assert_eq!(
+            notes_for_scope(&app.notes, &app.note_bindings, Some(&key_a), NotesScope::Doc).len(),
+            1
+        );
+
+        // 切换文档：清空编辑态，本文档视图只显示新文档关联的笔记（暂无）
+        app.open_file(&docs_dir, "b.md");
+        assert_eq!(app.active_file.as_deref(), Some("b.md"));
+        assert!(app.active_note.is_none());
+        assert_eq!(app.notes_scope, NotesScope::Doc);
+        let key_b = core::doc_key(&docs_dir, "b.md");
+        assert!(
+            notes_for_scope(&app.notes, &app.note_bindings, Some(&key_b), NotesScope::Doc).is_empty()
+        );
+        app.new_note();
+        let second = app.active_note.clone().unwrap();
+        assert_eq!(
+            app.note_bindings.get(&second.id).map(String::as_str),
+            Some(key_b.as_str())
+        );
+        assert_eq!(
+            notes_for_scope(&app.notes, &app.note_bindings, Some(&key_b), NotesScope::Doc).len(),
+            1
+        );
+
+        // 关闭文档回到全部视图
+        app.close_file();
+        assert!(app.active_file.is_none());
+        assert_eq!(app.notes_scope, NotesScope::All);
+        assert!(app.active_note.is_none());
+        assert_eq!(
+            notes_for_scope(&app.notes, &app.note_bindings, None, NotesScope::All).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn binding_actions_rebind_unbind_and_delete_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes_dir = tmp.path().join("notes");
+        let docs_dir = tmp.path().join("docs");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        std::fs::write(docs_dir.join("a.md"), "# A").unwrap();
+        std::fs::write(docs_dir.join("b.md"), "# B").unwrap();
+        let mut app = test_app(notes_dir.clone());
+        open_root(&mut app, &docs_dir, &["a.md", "b.md"]);
+        app.open_file(&docs_dir, "a.md");
+        app.new_note();
+        let note = app.active_note.clone().unwrap();
+        let key_a = core::doc_key(&docs_dir, "a.md");
+        let key_b = core::doc_key(&docs_dir, "b.md");
+
+        // 改绑到当前文档
+        app.open_file(&docs_dir, "b.md");
+        app.select_note(&note.id);
+        assert!(app.note_bindings.get(&note.id).is_some_and(|k| k == &key_a));
+        app.bind_active_note_to_current_doc();
+        assert!(app.note_bindings.get(&note.id).is_some_and(|k| k == &key_b));
+        assert_eq!(
+            core::load_note_bindings(&notes_dir.join("note_bindings.json")),
+            app.note_bindings
+        );
+
+        // 在本文档视图取消关联：退出编辑，但笔记保留
+        app.notes_scope = NotesScope::Doc;
+        app.unbind_active_note();
+        assert!(app.note_bindings.get(&note.id).is_none());
+        assert!(app.active_note.is_none());
+        assert_eq!(app.notes.len(), 1);
+
+        // 重新关联后删除笔记，应同步清理绑定索引
+        app.notes_scope = NotesScope::All;
+        app.select_note(&note.id);
+        app.bind_active_note_to_current_doc();
+        assert!(app.note_bindings.contains_key(&note.id));
+        app.delete_active_note();
+        assert!(!app.note_bindings.contains_key(&note.id));
+        assert!(app.notes.is_empty());
+        assert!(core::load_note_bindings(&notes_dir.join("note_bindings.json")).is_empty());
+        assert!(!notes_dir.join(&note.id).exists());
+    }
+
+    #[test]
+    fn new_note_rolls_back_when_binding_save_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes_dir = tmp.path().join("notes");
+        let docs_dir = tmp.path().join("docs");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        std::fs::write(docs_dir.join("a.md"), "# A").unwrap();
+        let mut app = test_app(notes_dir.clone());
+        open_root(&mut app, &docs_dir, &["a.md"]);
+        app.open_file(&docs_dir, "a.md");
+        // 绑定索引路径指向目录，使原子 rename 失败
+        let blocked = notes_dir.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        app.note_bindings_path = Some(blocked);
+
+        app.new_note();
+        assert!(app.notes.is_empty());
+        assert!(app.active_note.is_none());
+        assert!(app.note_bindings.is_empty());
+        assert!(core::list_notes_in(&notes_dir).unwrap().is_empty());
+        assert!(app
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("保存笔记绑定失败")));
+    }
+
+    #[test]
+    fn document_switch_flushes_dirty_note_and_aborts_on_save_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes_dir = tmp.path().join("notes");
+        let docs_dir = tmp.path().join("docs");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        std::fs::write(docs_dir.join("a.md"), "# A").unwrap();
+        std::fs::write(docs_dir.join("b.md"), "# B").unwrap();
+        let mut app = test_app(notes_dir.clone());
+        open_root(&mut app, &docs_dir, &["a.md", "b.md"]);
+        app.open_file(&docs_dir, "a.md");
+        app.new_note();
+        let note_id = app.active_note.clone().unwrap().id;
+        app.note_content = "未保存内容".into();
+        app.note_dirty = true;
+        app.save_due = Some(Instant::now());
+
+        // 让保存失败：切换应中止，保留原文档与未保存内容
+        std::fs::remove_dir_all(&notes_dir).unwrap();
+        app.open_file(&docs_dir, "b.md");
+        assert_eq!(app.active_file.as_deref(), Some("a.md"));
+        assert!(app.active_note.is_some());
+        assert!(app.note_dirty);
+        assert_eq!(app.note_content, "未保存内容");
+
+        // 恢复目录后切换成功：先保存旧笔记，再打开新文档并退出笔记编辑态
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        // 笔记文件缺失时保存会按「笔记不存在」拒绝，恢复空文件模拟磁盘恢复
+        std::fs::write(notes_dir.join(&note_id), "").unwrap();
+        app.open_file(&docs_dir, "b.md");
+        assert_eq!(app.active_file.as_deref(), Some("b.md"));
+        assert!(app.active_note.is_none());
+        assert!(!app.note_dirty);
+        assert_eq!(core::read_note_in(&notes_dir, &note_id).unwrap(), "未保存内容");
     }
 
     fn editor_frame(
@@ -1948,6 +2949,7 @@ mod tests {
     fn close_file_clears_document_state() {
         let tmp = tempfile::tempdir().unwrap();
         let mut app = test_app(tmp.path().to_path_buf());
+        app.active_root = Some(tmp.path().to_path_buf());
         app.active_file = Some("guide/reading.md".into());
         app.doc_markdown = "# 标题".into();
         app.doc_links = vec!["notes.md".into()];
@@ -1956,74 +2958,447 @@ mod tests {
 
         app.close_file();
 
+        assert!(app.active_root.is_none());
         assert!(app.active_file.is_none());
         assert!(app.doc_markdown.is_empty());
         assert!(app.doc_links.is_empty());
         assert!(app.doc_image_scheme.is_empty());
-        assert_eq!(app.reader_hint, "从左侧选择一篇文档开始阅读。");
+        assert_eq!(app.reader_hint, OPEN_FOLDER_HINT);
     }
 
     #[test]
-    fn close_folder_clears_folder_and_reader_state() {
+    fn close_folder_clears_only_that_root_when_active() {
         let tmp = tempfile::tempdir().unwrap();
+        let docs_a = tmp.path().join("docs-a");
+        let docs_b = tmp.path().join("docs-b");
         let mut app = test_app(tmp.path().to_path_buf());
-        app.folder = Some(tmp.path().to_path_buf());
-        app.files = vec!["guide/reading.md".into()];
+        open_root(&mut app, &docs_a, &["guide/reading.md"]);
+        open_root(&mut app, &docs_b, &["b.md"]);
+        app.active_root = Some(docs_a.clone());
         app.active_file = Some("guide/reading.md".into());
         app.doc_markdown = "# 标题".into();
         app.doc_links = vec!["notes.md".into()];
         app.doc_image_scheme = "file:///tmp/".into();
         app.reader_hint = "旧提示".into();
-        app.settings.last_folder = Some("D:/docs".into());
+        app.settings.last_folder = Some("D:/legacy".into());
         let mut saved: Option<Settings> = None;
 
-        app.close_folder_with(|s| {
+        app.close_folder_with(&docs_a, |s| {
             saved = Some(s.clone());
             Ok(())
         });
 
-        assert!(app.folder.is_none());
-        assert!(app.files.is_empty());
+        assert_eq!(app.folders.len(), 1);
+        assert_eq!(app.folders[0].path, docs_b);
+        assert!(app.active_root.is_none());
         assert!(app.active_file.is_none());
         assert!(app.doc_markdown.is_empty());
         assert!(app.doc_links.is_empty());
         assert!(app.doc_image_scheme.is_empty());
+        assert_eq!(app.reader_hint, SELECT_DOC_HINT);
         assert_eq!(
-            app.reader_hint,
-            "打开一个本地 Markdown 文件夹，从左侧选择文档开始阅读。"
+            app.settings.open_folders,
+            vec![docs_b.to_string_lossy().into_owned()]
         );
         assert_eq!(app.settings.last_folder, None);
-        assert_eq!(saved.expect("应保存设置").last_folder, None);
+        let saved = saved.expect("应保存设置");
+        assert_eq!(saved.open_folders, app.settings.open_folders);
+        assert_eq!(saved.last_folder, None);
+    }
+
+    #[test]
+    fn closing_inactive_root_keeps_active_document_and_other_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs_a = tmp.path().join("docs-a");
+        let docs_b = tmp.path().join("docs-b");
+        std::fs::create_dir_all(&docs_a).unwrap();
+        std::fs::create_dir_all(&docs_b).unwrap();
+        std::fs::write(docs_a.join("a.md"), "# A").unwrap();
+        std::fs::write(docs_b.join("b.md"), "# B").unwrap();
+        let notes_dir = tmp.path().join("notes");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        let mut app = test_app(notes_dir);
+        open_root(&mut app, &docs_a, &["a.md"]);
+        open_root(&mut app, &docs_b, &["b.md"]);
+        app.open_file(&docs_a, "a.md");
+        app.reader_hint = SELECT_DOC_HINT.into();
+        let mut saved: Option<Settings> = None;
+
+        app.close_folder_with(&docs_b, |s| {
+            saved = Some(s.clone());
+            Ok(())
+        });
+
+        assert_eq!(app.folders.len(), 1);
+        assert_eq!(app.folders[0].path, docs_a);
+        assert_eq!(app.active_root.as_deref(), Some(docs_a.as_path()));
+        assert_eq!(app.active_file.as_deref(), Some("a.md"));
+        assert_eq!(app.doc_markdown, "# A");
+        assert_eq!(app.reader_hint, SELECT_DOC_HINT);
+        assert_eq!(
+            saved.expect("应保存设置").open_folders,
+            vec![docs_a.to_string_lossy().into_owned()]
+        );
+    }
+
+    #[test]
+    fn external_drop_refreshes_only_target_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes_dir = tmp.path().join("notes");
+        let docs_a = tmp.path().join("docs-a");
+        let docs_b = tmp.path().join("docs-b");
+        let source_dir = tmp.path().join("source");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::create_dir_all(&docs_a).unwrap();
+        std::fs::create_dir_all(&docs_b).unwrap();
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::write(docs_a.join("a.md"), "# A").unwrap();
+        std::fs::write(docs_b.join("b.md"), "# B").unwrap();
+        let source = source_dir.join("new.md");
+        std::fs::write(&source, "# New").unwrap();
+        let mut app = test_app(notes_dir);
+        open_root(&mut app, &docs_a, &["a.md"]);
+        open_root(&mut app, &docs_b, &["b.md"]);
+
+        app.handle_external_drop(
+            Some(DropTarget::ImportDir {
+                folder: docs_b.clone(),
+                dir: String::new(),
+            }),
+            vec![source],
+        );
+
+        assert_eq!(app.folders[0].files, vec!["a.md".to_string()]);
+        assert_eq!(
+            app.folders[1].files,
+            vec!["b.md".to_string(), "new.md".to_string()]
+        );
+        assert!(!docs_a.join("new.md").exists());
+        assert!(docs_b.join("new.md").exists());
+    }
+
+    #[test]
+    fn close_item_hides_subtree_persists_and_clears_active_document() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes_dir = tmp.path().join("notes");
+        let docs = tmp.path().join("docs");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::create_dir_all(docs.join("course/week1")).unwrap();
+        std::fs::write(docs.join("course/week1/a.md"), "# A").unwrap();
+        std::fs::write(docs.join("course/b.md"), "# B").unwrap();
+        std::fs::write(docs.join("other.md"), "# O").unwrap();
+        let mut app = test_app(notes_dir);
+        open_root(&mut app, &docs, &["course/b.md", "course/week1/a.md", "other.md"]);
+        app.open_file(&docs, "course/week1/a.md");
+        let mut saved: Option<Settings> = None;
+
+        app.close_item_with(&docs, "course", |s| {
+            saved = Some(s.clone());
+            Ok(())
+        });
+
+        assert_eq!(app.folders[0].files, vec!["other.md".to_string()]);
+        assert!(app.active_file.is_none());
+        assert!(app.active_root.is_none());
+        assert_eq!(app.reader_hint, SELECT_DOC_HINT);
+        let saved = saved.expect("应保存设置");
+        assert_eq!(
+            saved.closed_items.get(&closed_key(&docs)),
+            Some(&vec!["course".to_string()])
+        );
+    }
+
+    #[test]
+    fn closing_inactive_item_keeps_active_document() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        std::fs::create_dir_all(docs.join("course")).unwrap();
+        std::fs::write(docs.join("course/a.md"), "# A").unwrap();
+        std::fs::write(docs.join("other.md"), "# O").unwrap();
+        let mut app = test_app(tmp.path().join("notes"));
+        open_root(&mut app, &docs, &["course/a.md", "other.md"]);
+        app.open_file(&docs, "other.md");
+
+        app.close_item_with(&docs, "course/a.md", |_| Ok(()));
+
+        assert_eq!(app.folders[0].files, vec!["other.md".to_string()]);
+        assert_eq!(app.active_file.as_deref(), Some("other.md"));
+        assert_eq!(app.active_root.as_deref(), Some(docs.as_path()));
+        assert_eq!(app.doc_markdown, "# O");
+    }
+
+    #[test]
+    fn closing_active_item_flushes_note_and_aborts_on_save_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes_dir = tmp.path().join("notes");
+        let docs = tmp.path().join("docs");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::create_dir_all(docs.join("course")).unwrap();
+        std::fs::write(docs.join("course/a.md"), "# A").unwrap();
+        std::fs::write(docs.join("other.md"), "# O").unwrap();
+        let mut app = test_app(notes_dir.clone());
+        open_root(&mut app, &docs, &["course/a.md", "other.md"]);
+        app.open_file(&docs, "course/a.md");
+        app.new_note();
+        let note_id = app.active_note.clone().unwrap().id;
+        app.note_content = "未保存内容".into();
+        app.note_dirty = true;
+        app.save_due = Some(Instant::now());
+
+        std::fs::remove_dir_all(&notes_dir).unwrap();
+        app.close_item_with(&docs, "course/a.md", |_| panic!("保存失败时不应保存设置"));
+        assert!(app.settings.closed_items.is_empty());
+        assert_eq!(app.folders[0].files.len(), 2);
+        assert_eq!(app.active_file.as_deref(), Some("course/a.md"));
+        assert!(app.active_note.is_some());
+        assert!(app.note_dirty);
+        assert_eq!(app.note_content, "未保存内容");
+
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::write(notes_dir.join(&note_id), "").unwrap();
+        let mut saved: Option<Settings> = None;
+        app.close_item_with(&docs, "course/a.md", |s| {
+            saved = Some(s.clone());
+            Ok(())
+        });
+        assert_eq!(app.folders[0].files, vec!["other.md".to_string()]);
+        assert!(app.active_file.is_none());
+        assert!(app.active_note.is_none());
+        assert!(!app.note_dirty);
+        assert_eq!(core::read_note_in(&notes_dir, &note_id).unwrap(), "未保存内容");
+        assert_eq!(
+            saved.expect("应保存设置").closed_items.get(&closed_key(&docs)),
+            Some(&vec!["course/a.md".to_string()])
+        );
+    }
+
+    #[test]
+    fn scan_folder_filtered_hides_closed_subtrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        std::fs::create_dir_all(docs.join("course/week1")).unwrap();
+        std::fs::create_dir_all(docs.join("course2")).unwrap();
+        std::fs::write(docs.join("course/week1/a.md"), "# A").unwrap();
+        std::fs::write(docs.join("course/b.md"), "# B").unwrap();
+        std::fs::write(docs.join("course2/c.md"), "# C").unwrap();
+        std::fs::write(docs.join("other.md"), "# O").unwrap();
+        let mut closed = BTreeMap::new();
+        closed.insert(closed_key(&docs), vec!["course".to_string()]);
+
+        let files = scan_folder_filtered(&docs, &closed).unwrap();
+
+        assert_eq!(
+            files,
+            vec![
+                "course2/c.md".to_string(),
+                "other.md".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn reopening_folder_unhides_closed_items() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        std::fs::create_dir_all(docs.join("course/week1")).unwrap();
+        std::fs::write(docs.join("course/week1/a.md"), "# A").unwrap();
+        std::fs::write(docs.join("course/b.md"), "# B").unwrap();
+        std::fs::write(docs.join("other.md"), "# O").unwrap();
+        let mut app = test_app(tmp.path().join("notes"));
+        open_root(&mut app, &docs, &["other.md"]);
+        app.settings
+            .closed_items
+            .insert(closed_key(&docs), vec!["course".to_string()]);
+        let mut saved: Option<Settings> = None;
+
+        // 重新选择被关闭的子文件夹：从原根恢复，不重复登记为根
+        app.load_folder_with(docs.join("course"), |s| {
+            saved = Some(s.clone());
+            Ok(())
+        });
+
+        assert_eq!(app.folders.len(), 1);
+        assert!(!app.settings.closed_items.contains_key(&closed_key(&docs)));
+        assert_eq!(
+            app.folders[0].files,
+            vec![
+                "course/b.md".to_string(),
+                "course/week1/a.md".to_string(),
+                "other.md".to_string()
+            ]
+        );
+        assert!(saved.expect("应保存设置").closed_items.is_empty());
+        assert!(app
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("已重新打开")));
+
+        // 重新选择整个根文件夹：清除其中全部关闭项并重新扫描
+        app.settings
+            .closed_items
+            .insert(closed_key(&docs), vec!["course".to_string(), "other.md".to_string()]);
+        app.folders[0].files.clear();
+        app.load_folder_with(docs.clone(), |_| Ok(()));
+        assert!(!app.settings.closed_items.contains_key(&closed_key(&docs)));
+        assert_eq!(app.folders.len(), 1);
+        assert_eq!(app.folders[0].files.len(), 3);
+    }
+
+    #[test]
+    fn closing_last_root_without_active_doc_restores_open_folder_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app(tmp.path().to_path_buf());
+        open_root(&mut app, tmp.path(), &[]);
+        app.reader_hint = SELECT_DOC_HINT.into();
+        app.close_folder_with(tmp.path(), |_| Ok(()));
+        assert!(app.folders.is_empty());
+        assert_eq!(app.reader_hint, OPEN_FOLDER_HINT);
+    }
+
+    #[test]
+    fn closing_active_root_flushes_note_and_aborts_on_save_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes_dir = tmp.path().join("notes");
+        let docs_a = tmp.path().join("docs-a");
+        let docs_b = tmp.path().join("docs-b");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::create_dir_all(&docs_a).unwrap();
+        std::fs::create_dir_all(&docs_b).unwrap();
+        std::fs::write(docs_a.join("a.md"), "# A").unwrap();
+        std::fs::write(docs_b.join("b.md"), "# B").unwrap();
+        let mut app = test_app(notes_dir.clone());
+        open_root(&mut app, &docs_a, &["a.md"]);
+        open_root(&mut app, &docs_b, &["b.md"]);
+        app.open_file(&docs_a, "a.md");
+        app.new_note();
+        let note_id = app.active_note.clone().unwrap().id;
+        app.note_content = "未保存内容".into();
+        app.note_dirty = true;
+        app.save_due = Some(Instant::now());
+
+        // 保存失败：关闭正在阅读的文件夹应中止，根文件夹、文档与未保存内容都保留
+        std::fs::remove_dir_all(&notes_dir).unwrap();
+        app.close_folder_with(&docs_a, |_| panic!("保存失败时不应保存设置"));
+        assert_eq!(app.folders.len(), 2);
+        assert_eq!(app.active_root.as_deref(), Some(docs_a.as_path()));
+        assert_eq!(app.active_file.as_deref(), Some("a.md"));
+        assert!(app.active_note.is_some());
+        assert!(app.note_dirty);
+        assert_eq!(app.note_content, "未保存内容");
+
+        // 恢复后关闭成功：先保存笔记，再只移除 docs-a 并清空阅读状态
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::write(notes_dir.join(&note_id), "").unwrap();
+        let mut saved: Option<Settings> = None;
+        app.close_folder_with(&docs_a, |s| {
+            saved = Some(s.clone());
+            Ok(())
+        });
+        assert_eq!(app.folders.len(), 1);
+        assert_eq!(app.folders[0].path, docs_b);
+        assert!(app.active_root.is_none());
+        assert!(app.active_file.is_none());
+        assert!(app.active_note.is_none());
+        assert!(!app.note_dirty);
+        assert_eq!(core::read_note_in(&notes_dir, &note_id).unwrap(), "未保存内容");
+        assert_eq!(
+            saved.expect("应保存设置").open_folders,
+            vec![docs_b.to_string_lossy().into_owned()]
+        );
+    }
+
+    #[test]
+    fn opening_multiple_roots_appends_deduplicates_and_keeps_document() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes_dir = tmp.path().join("notes");
+        let docs_a = tmp.path().join("docs-a");
+        let docs_b = tmp.path().join("docs-b");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::create_dir_all(&docs_a).unwrap();
+        std::fs::create_dir_all(&docs_b).unwrap();
+        std::fs::write(docs_a.join("a.md"), "# A").unwrap();
+        std::fs::write(docs_b.join("b.md"), "# B").unwrap();
+        let mut app = test_app(notes_dir);
+
+        app.load_folder_with(docs_a.clone(), |s| {
+            assert_eq!(s.open_folders, vec![docs_a.to_string_lossy().into_owned()]);
+            Ok(())
+        });
+        assert_eq!(app.folders.len(), 1);
+        assert_eq!(app.reader_hint, SELECT_DOC_HINT);
+        app.open_file(&docs_a, "a.md");
+        app.load_folder_with(docs_b.clone(), |s| {
+            assert_eq!(
+                s.open_folders,
+                vec![
+                    docs_a.to_string_lossy().into_owned(),
+                    docs_b.to_string_lossy().into_owned()
+                ]
+            );
+            Ok(())
+        });
+        assert_eq!(app.folders.len(), 2);
+        assert_eq!(app.active_root.as_deref(), Some(docs_a.as_path()));
+        assert_eq!(app.active_file.as_deref(), Some("a.md"));
+        assert_eq!(app.doc_markdown, "# A");
+
+        let calls = std::cell::Cell::new(0);
+        app.load_folder_with(docs_a.clone(), |_| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert_eq!(calls.get(), 0);
+        assert_eq!(app.folders.len(), 2);
+        assert!(app
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("已经打开")));
+    }
+
+    #[test]
+    fn take_saved_folders_migrates_legacy_last_folder() {
+        let mut legacy = Settings {
+            last_folder: Some("D:/docs".into()),
+            ..Default::default()
+        };
+        assert_eq!(take_saved_folders(&mut legacy), vec!["D:/docs".to_string()]);
+        assert!(legacy.last_folder.is_none());
+
+        let mut both = Settings {
+            last_folder: Some("D:/legacy".into()),
+            open_folders: vec!["D:/a".into(), "D:/b".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            take_saved_folders(&mut both),
+            vec!["D:/a".to_string(), "D:/b".to_string()]
+        );
+        assert!(both.open_folders.is_empty());
+        assert!(both.last_folder.is_none());
     }
 
     #[test]
     fn drop_target_hits_rows_then_root() {
+        let root = PathBuf::from("D:/docs");
         let zone = |y: f32, dir: &str| DropZone {
             rect: egui::Rect::from_min_max(egui::pos2(0.0, y), egui::pos2(200.0, y + 20.0)),
+            folder: root.clone(),
             dir: dir.into(),
         };
+        let target = |dir: &str| {
+            Some(DropTarget::ImportDir {
+                folder: root.clone(),
+                dir: dir.into(),
+            })
+        };
         let zones = vec![zone(10.0, "guide"), zone(32.0, "guide/advanced")];
-        let root = Some(egui::Rect::from_min_max(
-            egui::pos2(0.0, 0.0),
-            egui::pos2(220.0, 300.0),
-        ));
+        assert_eq!(drop_target_at(egui::pos2(50.0, 20.0), &zones), target("guide"));
         assert_eq!(
-            drop_target_at(egui::pos2(50.0, 20.0), &zones, root),
-            Some("guide".into())
+            drop_target_at(egui::pos2(50.0, 42.0), &zones),
+            target("guide/advanced")
         );
-        assert_eq!(
-            drop_target_at(egui::pos2(50.0, 42.0), &zones, root),
-            Some("guide/advanced".into())
-        );
-        assert_eq!(
-            drop_target_at(egui::pos2(50.0, 150.0), &zones, root),
-            Some(String::new())
-        );
-        assert_eq!(
-            drop_target_at(egui::pos2(300.0, 150.0), &zones, root),
-            None
-        );
-        assert_eq!(drop_target_at(egui::pos2(50.0, 150.0), &zones, None), None);
+        assert_eq!(drop_target_at(egui::pos2(50.0, 150.0), &zones), None);
+        assert_eq!(drop_target_at(egui::pos2(300.0, 20.0), &zones), None);
         assert_eq!(parent_rel_dir("guide/advanced/x.md"), "guide/advanced");
         assert_eq!(parent_rel_dir("README.md"), "");
     }
@@ -2032,7 +3407,7 @@ mod tests {
     fn no_folder_drop_targets_default_library() {
         let tmp = tempfile::tempdir().unwrap();
         let mut app = test_app(tmp.path().to_path_buf());
-        assert!(app.folder.is_none());
+        assert!(app.folders.is_empty());
         // 未打开文件夹时窗口内任意位置都落到默认文档库（不依赖文档栏可见）
         assert_eq!(
             app.drop_target_at(egui::pos2(600.0, 300.0)),
@@ -2045,16 +3420,21 @@ mod tests {
         );
 
         // 打开文件夹后恢复按文件树层判定
-        app.folder = Some(tmp.path().to_path_buf());
+        let root = tmp.path().to_path_buf();
+        open_root(&mut app, &root, &[]);
         assert_eq!(app.drop_target_at(egui::pos2(50.0, 150.0)), None);
         app.settings.show_files = true;
-        app.drop_root_rect = Some(egui::Rect::from_min_max(
-            egui::pos2(0.0, 0.0),
-            egui::pos2(200.0, 300.0),
-        ));
+        app.drop_zones.push(DropZone {
+            rect: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(200.0, 300.0)),
+            folder: root.clone(),
+            dir: String::new(),
+        });
         assert_eq!(
             app.drop_target_at(egui::pos2(50.0, 150.0)),
-            Some(DropTarget::ImportDir(String::new()))
+            Some(DropTarget::ImportDir {
+                folder: root.clone(),
+                dir: String::new(),
+            })
         );
         assert_eq!(app.drop_target_at(egui::pos2(300.0, 150.0)), None);
     }
