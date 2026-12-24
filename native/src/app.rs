@@ -7,6 +7,7 @@ use egui::{
     Align, Align2, Color32, CursorIcon, FontFamily, FontId, Id, Key, Layout, Margin, Modifiers,
     RichText, ScrollArea, Sense, Stroke, TextEdit, Theme, Ui, UiBuilder,
 };
+use egui::text::{LayoutJob, TextFormat};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use egui_software_backend::SoftwareBackend;
 use std::collections::BTreeMap;
@@ -20,6 +21,9 @@ const NARROW_BREAKPOINT: f32 = 1100.0;
 const NOTES_MIN_WIDTH: f32 = 220.0;
 const NOTES_MAX_WIDTH: f32 = 520.0;
 const READER_MIN_WIDTH: f32 = 200.0;
+const SEARCH_WIDTH: f32 = 190.0;
+const SEARCH_POPUP_WIDTH: f32 = 420.0;
+const SEARCH_POPUP_MAX_HEIGHT: f32 = 560.0;
 const OPEN_FOLDER_HINT: &str = "打开一个本地 Markdown 文件夹，从左侧选择文档开始阅读。";
 const SELECT_DOC_HINT: &str = "从左侧选择一篇文档开始阅读。";
 
@@ -131,6 +135,12 @@ pub struct MyViewer {
     reader_hint: String,
     doc_cache: CommonMarkCache,
 
+    // 搜索
+    search_query: String,
+    search_results: Vec<SearchHit>,
+    search_applied_query: String,
+    search_dirty: bool,
+
     // 笔记
     notes: Vec<NoteMeta>,
     note_bindings: core::NoteBindings,
@@ -190,6 +200,10 @@ impl MyViewer {
             doc_image_scheme: String::new(),
             reader_hint: OPEN_FOLDER_HINT.into(),
             doc_cache: CommonMarkCache::default(),
+            search_query: String::new(),
+            search_results: Vec::new(),
+            search_applied_query: String::new(),
+            search_dirty: true,
             notes: Vec::new(),
             note_bindings,
             note_bindings_path,
@@ -352,6 +366,7 @@ impl MyViewer {
                 match core::scan_markdown(&root) {
                     Ok(files) => {
                         self.folders[index].files = files;
+                        self.search_dirty = true;
                         if let Err(e) = save(&self.settings) {
                             self.toast(e);
                         }
@@ -374,6 +389,7 @@ impl MyViewer {
                 match scan_folder_filtered(&root, &self.settings.closed_items) {
                     Ok(files) => {
                         self.folders[index].files = files;
+                        self.search_dirty = true;
                         if let Err(e) = save(&self.settings) {
                             self.toast(e);
                         }
@@ -391,6 +407,7 @@ impl MyViewer {
         match scan_folder_filtered(&dir, &self.settings.closed_items) {
             Ok(files) => {
                 self.folders.push(OpenFolder { path: dir, files });
+                self.search_dirty = true;
                 if self.active_file.is_none() {
                     self.reader_hint = SELECT_DOC_HINT.into();
                 }
@@ -462,6 +479,7 @@ impl MyViewer {
         }
         let root_path = self.folders[index].path.clone();
         self.folders.remove(index);
+        self.search_dirty = true;
         self.settings.closed_items.remove(&closed_key(&root_path));
         if closes_active {
             let hint = if self.folders.is_empty() {
@@ -523,6 +541,7 @@ impl MyViewer {
             entry.push(rel.to_string());
         }
         self.folders[index].files.retain(|f| !path_within(f, rel));
+        self.search_dirty = true;
         if hides_active {
             self.reset_reader(SELECT_DOC_HINT);
         }
@@ -601,6 +620,15 @@ impl MyViewer {
     }
 
     fn handle_external_drop(&mut self, target: Option<DropTarget>, sources: Vec<PathBuf>) {
+        self.handle_external_drop_with(target, sources, core::save_settings);
+    }
+
+    fn handle_external_drop_with(
+        &mut self,
+        target: Option<DropTarget>,
+        sources: Vec<PathBuf>,
+        save: impl FnOnce(&Settings) -> Result<(), String>,
+    ) {
         let library_mode = self.folders.is_empty();
         let (folder, dest, dest_label) = match target {
             Some(DropTarget::DefaultLibrary) => {
@@ -663,8 +691,17 @@ impl MyViewer {
         if !extras.is_empty() {
             msg.push_str(&format!("（{}）", extras.join("，")));
         }
+        // 导入的文件/文件夹若仍记录在关闭项中（例如同名旧文件被关闭后又删除），
+        // 取消对应关闭项，否则扫描刷新后新导入项会继续被隐藏而无法打开
+        let key = closed_key(&folder);
+        let mut unhidden = false;
+        for rel in &summary.imported {
+            if unhide_closed_item(&mut self.settings.closed_items, &key, rel) {
+                unhidden = true;
+            }
+        }
         if library_mode {
-            self.load_folder(folder.clone());
+            self.load_folder_with(folder.clone(), save);
             if self.folders.iter().any(|f| f.path == folder) {
                 if let Some(first) = summary.imported.first() {
                     self.open_file(&folder, first);
@@ -673,11 +710,20 @@ impl MyViewer {
             }
             return;
         }
+        let save_err = if unhidden {
+            save(&self.settings).err()
+        } else {
+            None
+        };
         match scan_folder_filtered(&folder, &self.settings.closed_items) {
             Ok(files) => {
                 if let Some(root) = self.folders.iter_mut().find(|f| f.path == folder) {
                     root.files = files;
-                    self.toast(msg);
+                    self.search_dirty = true;
+                    match save_err {
+                        Some(e) => self.toast(e),
+                        None => self.toast(msg),
+                    }
                 } else {
                     self.toast("已复制文件，但对应文件夹已关闭");
                 }
@@ -985,7 +1031,8 @@ impl MyViewer {
 
     // ---------- 面板 ----------
 
-    fn topbar(&mut self, ui: &mut Ui, p: &Palette) {
+    fn topbar(&mut self, ui: &mut Ui, p: &Palette) -> egui::Rect {
+        let mut search_rect = egui::Rect::NOTHING;
         egui::Panel::top("topbar")
             .exact_size(48.0)
             .frame(egui::Frame::new().fill(p.surface).inner_margin(Margin::symmetric(14, 0)))
@@ -1025,6 +1072,17 @@ impl MyViewer {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let search_resp = ui.add_sized(
+                            egui::vec2(SEARCH_WIDTH, 30.0),
+                            TextEdit::singleline(&mut self.search_query)
+                                .id_salt("doc_search")
+                                .font(FontId::proportional(13.0))
+                                .margin(Margin::symmetric(8, 5))
+                                .hint_text(RichText::new("搜索已打开文档…").size(12.5).color(p.faint)),
+                        );
+                        search_rect = search_resp.rect;
+
+                        ui.add_space(8.0);
                         let (label, tip) = match self.theme {
                             Theme::Light => ("深色", "切换到深色主题"),
                             Theme::Dark => ("浅色", "切换到浅色主题"),
@@ -1064,6 +1122,111 @@ impl MyViewer {
                     });
                 });
             });
+        if self.refresh_search() {
+            ui.ctx().request_repaint();
+        }
+        search_rect
+    }
+
+    fn refresh_search(&mut self) -> bool {
+        let query = self.search_query.trim().to_lowercase();
+        if query == self.search_applied_query && !self.search_dirty {
+            return false;
+        }
+        self.search_results = search_open_folders(&self.folders, &query);
+        self.search_applied_query = query;
+        self.search_dirty = false;
+        true
+    }
+
+    fn search_overlay(&mut self, ctx: &egui::Context, p: &Palette, anchor: egui::Rect) {
+        if self.search_applied_query.is_empty() {
+            return;
+        }
+        let popup_outer_w = SEARCH_POPUP_WIDTH + 16.0;
+        let screen = ctx.content_rect();
+        let x = (anchor.right() - popup_outer_w).max(screen.left() + 8.0);
+        let y = anchor.bottom() + 6.0;
+        let list_max_h = (screen.bottom() - y - 64.0).clamp(80.0, SEARCH_POPUP_MAX_HEIGHT);
+        let list_total_h = self
+            .search_results
+            .iter()
+            .map(search_result_height)
+            .sum::<f32>()
+            + 2.0 * self.search_results.len().saturating_sub(1) as f32;
+        let list_h = list_total_h.min(list_max_h);
+        let query = self.search_applied_query.clone();
+        let mut clicked: Option<usize> = None;
+        egui::Area::new(Id::new("search_results"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(x, y))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(8, 8))
+                    .shadow(egui::Shadow {
+                        offset: [2, 3],
+                        blur: 10,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 36),
+                    })
+                    .show(ui, |ui| {
+                        let content_top = ui.cursor().top();
+                        ui.set_width(SEARCH_POPUP_WIDTH);
+                        if self.search_results.is_empty() {
+                            ui.label(
+                                RichText::new("未找到匹配的文档")
+                                    .size(12.5)
+                                    .color(p.faint),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!("找到 {} 篇文档", self.search_results.len()))
+                                    .size(11.5)
+                                    .color(p.faint),
+                            );
+                            ui.add_space(4.0);
+                            // Area 会按上一帧内容尺寸限制本帧可用高度，显式给出最小高度，
+                            // 让结果变多时列表能长到最大高度，而不是停在首次的默认高度。
+                            ui.set_min_height((ui.cursor().top() - content_top) + list_h);
+                            ScrollArea::vertical()
+                                .id_salt("search_results_scroll")
+                                .max_height(list_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    for (i, hit) in self.search_results.iter().enumerate() {
+                                        let active = self
+                                            .active_root
+                                            .as_deref()
+                                            .is_some_and(|r| same_folder(r, &hit.root))
+                                            && self.active_file.as_deref() == Some(hit.rel.as_str());
+                                        if search_result_item(ui, p, hit, &query, active).clicked() {
+                                            clicked = Some(i);
+                                        }
+                                    }
+                                });
+                        }
+                    });
+            });
+        if let Some(i) = clicked {
+            let Some(hit) = self.search_results.get(i).cloned() else { return };
+            self.open_file(&hit.root, &hit.rel);
+            let opened = self
+                .active_root
+                .as_deref()
+                .is_some_and(|r| same_folder(r, &hit.root))
+                && self.active_file.as_deref() == Some(hit.rel.as_str());
+            if opened {
+                self.search_query.clear();
+                self.search_results.clear();
+                self.search_applied_query.clear();
+                self.search_dirty = false;
+                ctx.request_repaint();
+            }
+        }
     }
 
     fn files_panel(&mut self, ui: &mut Ui, p: &Palette, width: f32) {
@@ -1763,7 +1926,7 @@ impl egui_software_backend::App for MyViewer {
         }
 
         let p = palette(self.theme);
-        self.topbar(ui, &p);
+        let search_rect = self.topbar(ui, &p);
 
         // 顶栏切换按钮可能刚改了 show_files / show_notes，布局参数必须在顶栏之后计算
         let content_width = ctx.content_rect().width();
@@ -1800,6 +1963,7 @@ impl egui_software_backend::App for MyViewer {
             ctx.request_repaint();
         }
         self.drag_overlay(&ctx, &p);
+        self.search_overlay(&ctx, &p, search_rect);
         self.confirm_modal(&ctx, &p);
         self.toast_overlay(&ctx, &p);
     }
@@ -1812,6 +1976,192 @@ impl egui_software_backend::App for MyViewer {
 }
 
 // ---------- 纯函数与小部件 ----------
+
+/// 搜索命中的已打开文档：`snippet` 为内容命中时的摘要行（标题命中但内容未命中时为 None）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SearchHit {
+    root: PathBuf,
+    rel: String,
+    snippet: Option<String>,
+}
+
+fn search_open_folders(folders: &[OpenFolder], query_lower: &str) -> Vec<SearchHit> {
+    if query_lower.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for folder in folders {
+        for rel in &folder.files {
+            let title_hit = rel.to_lowercase().contains(query_lower);
+            let content = core::read_markdown(&folder.path.join(rel)).unwrap_or_default();
+            let content_hit = content.to_lowercase().contains(query_lower);
+            if title_hit || content_hit {
+                hits.push(SearchHit {
+                    root: folder.path.clone(),
+                    rel: rel.clone(),
+                    snippet: content_hit.then(|| search_snippet(&content, query_lower)),
+                });
+            }
+        }
+    }
+    hits
+}
+
+fn search_snippet(content: &str, query_lower: &str) -> String {
+    let Some(line) = content.lines().find(|l| l.to_lowercase().contains(query_lower)) else {
+        return String::new();
+    };
+    let line = line.trim();
+    let lower = line.to_lowercase();
+    let Some(match_byte) = lower.find(query_lower) else {
+        return truncate_chars(line, 72);
+    };
+    if lower.len() != line.len() {
+        return truncate_chars(line, 72);
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let match_char = line[..match_byte].chars().count();
+    let query_chars = query_lower.chars().count();
+    let context = 18usize;
+    let start = match_char.saturating_sub(context);
+    let end = (match_char + query_chars + context).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    for c in &chars[start..end] {
+        out.push(if *c == '\t' { ' ' } else { *c });
+    }
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out: String = s.chars().take(max_chars).collect();
+    if s.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn match_ranges(text: &str, query_lower: &str) -> Vec<(usize, usize)> {
+    if query_lower.is_empty() {
+        return Vec::new();
+    }
+    let lower = text.to_lowercase();
+    if lower.len() != text.len() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find(query_lower) {
+        let start = from + pos;
+        let end = start + query_lower.len();
+        ranges.push((start, end));
+        from = end;
+    }
+    ranges
+}
+
+fn highlight_job(
+    text: &str,
+    query_lower: &str,
+    font_size: f32,
+    base: Color32,
+    highlight: Color32,
+    highlight_bg: Color32,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let font_id = FontId::proportional(font_size);
+    let ranges = match_ranges(text, query_lower);
+    let mut pos = 0;
+    for (start, end) in ranges {
+        if start > pos {
+            job.append(
+                &text[pos..start],
+                0.0,
+                TextFormat { font_id: font_id.clone(), color: base, ..Default::default() },
+            );
+        }
+        job.append(
+            &text[start..end],
+            0.0,
+            TextFormat {
+                font_id: font_id.clone(),
+                color: highlight,
+                background: highlight_bg,
+                ..Default::default()
+            },
+        );
+        pos = end;
+    }
+    if pos < text.len() {
+        job.append(
+            &text[pos..],
+            0.0,
+            TextFormat { font_id, color: base, ..Default::default() },
+        );
+    }
+    job
+}
+
+fn search_result_height(hit: &SearchHit) -> f32 {
+    if hit.snippet.is_some() { 44.0 } else { 30.0 }
+}
+
+fn search_result_item(
+    ui: &mut Ui,
+    p: &Palette,
+    hit: &SearchHit,
+    query_lower: &str,
+    active: bool,
+) -> egui::Response {
+    let width = ui.available_width();
+    let height = search_result_height(hit);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0, p.surface_hover);
+    }
+    let title_color = if active { p.accent } else { p.text };
+    let title_job = highlight_job(
+        &hit.rel,
+        query_lower,
+        13.0,
+        title_color,
+        p.accent,
+        p.accent_soft,
+    );
+    let text_rect = rect.shrink2(egui::vec2(8.0, 0.0));
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(text_rect)
+            .layout(Layout::top_down(Align::LEFT)),
+    );
+    child.spacing_mut().item_spacing.y = 0.0;
+    if hit.snippet.is_some() {
+        child.add_space(4.0);
+        child.add(egui::Label::new(title_job).truncate().selectable(false));
+        if let Some(snippet) = &hit.snippet {
+            let snippet_job = highlight_job(
+                snippet,
+                query_lower,
+                11.5,
+                if active { p.muted } else { p.faint },
+                p.accent,
+                p.accent_soft,
+            );
+            child.add(egui::Label::new(snippet_job).truncate().selectable(false));
+        }
+    } else {
+        child.add_space(6.0);
+        child.add(egui::Label::new(title_job).truncate().selectable(false));
+    }
+    let tip = hit.root.join(&hit.rel).to_string_lossy().into_owned();
+    resp.on_hover_text(tip)
+}
 
 /// 文件树一行的外部拖入命中区；`folder` 是所属根文件夹，`dir` 是松手后导入的目标相对目录（空串表示根目录）。
 #[derive(Debug, Clone, PartialEq)]
@@ -2547,6 +2897,10 @@ mod tests {
             doc_image_scheme: String::new(),
             reader_hint: String::new(),
             doc_cache: CommonMarkCache::default(),
+            search_query: String::new(),
+            search_results: Vec::new(),
+            search_applied_query: String::new(),
+            search_dirty: true,
             notes: Vec::new(),
             note_bindings: core::NoteBindings::new(),
             note_bindings_path: Some(note_bindings_path),
@@ -3075,6 +3429,47 @@ mod tests {
         );
         assert!(!docs_a.join("new.md").exists());
         assert!(docs_b.join("new.md").exists());
+    }
+
+    #[test]
+    fn drag_in_unhides_stale_closed_items() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("library");
+        let source_dir = tmp.path().join("source");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(source_dir.join("go")).unwrap();
+        let file = source_dir.join("closed.md");
+        std::fs::write(&file, "# Closed").unwrap();
+        std::fs::write(source_dir.join("go/lesson.md"), "# Lesson").unwrap();
+        let mut app = test_app(tmp.path().join("notes"));
+        open_root(&mut app, &docs, &[]);
+        app.settings.closed_items.insert(
+            closed_key(&docs),
+            vec!["closed.md".into(), "go".into()],
+        );
+        let mut saved: Option<Settings> = None;
+
+        app.handle_external_drop_with(
+            Some(DropTarget::ImportDir {
+                folder: docs.clone(),
+                dir: String::new(),
+            }),
+            vec![file, source_dir.join("go")],
+            |s| {
+                saved = Some(s.clone());
+                Ok(())
+            },
+        );
+
+        assert_eq!(
+            app.folders[0].files,
+            vec!["closed.md".to_string(), "go/lesson.md".to_string()]
+        );
+        assert!(app.settings.closed_items.is_empty());
+        assert!(saved.expect("应保存设置").closed_items.is_empty());
+        app.open_file(&docs, "closed.md");
+        assert_eq!(app.active_file.as_deref(), Some("closed.md"));
+        assert_eq!(app.doc_markdown, "# Closed");
     }
 
     #[test]
@@ -3917,5 +4312,67 @@ mod tests {
         );
         assert_eq!(app.settings.notes_width, Some(370.0));
         assert_eq!(*saves.borrow(), vec![Some(370.0)]);
+    }
+
+    #[test]
+    fn search_open_folders_matches_title_and_content_case_insensitively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        std::fs::create_dir_all(docs.join("guide")).unwrap();
+        std::fs::write(docs.join("guide/Intro.md"), "# 简介\n没有关键词").unwrap();
+        std::fs::write(
+            docs.join("guide/usage.md"),
+            "第一行\n这里讲 Rust 异步与 Search_Term 的用法\n最后一行",
+        )
+        .unwrap();
+        std::fs::write(docs.join("other.md"), "unrelated").unwrap();
+        let mut app = test_app(tmp.path().join("notes"));
+        open_root(
+            &mut app,
+            &docs,
+            &["guide/Intro.md", "guide/usage.md", "other.md"],
+        );
+
+        // 标题命中（大小写不敏感）：只需要 rel，内容不匹配时没有摘要
+        let title_hits = search_open_folders(&app.folders, "intro");
+        assert_eq!(title_hits.len(), 1);
+        assert_eq!(title_hits[0].rel, "guide/Intro.md");
+        assert_eq!(title_hits[0].root, docs);
+        assert!(title_hits[0].snippet.is_none());
+
+        // 内容命中：返回摘要行并保留原文大小写
+        let content_hits = search_open_folders(&app.folders, "search_term");
+        assert_eq!(content_hits.len(), 1);
+        assert_eq!(content_hits[0].rel, "guide/usage.md");
+        let snippet = content_hits[0].snippet.as_deref().unwrap();
+        assert_eq!(snippet, "这里讲 Rust 异步与 Search_Term 的用法");
+        assert!(snippet.contains("Search_Term"));
+        assert!(snippet.contains("Rust"));
+
+        // 点击命中结果（root + rel）可直接打开到中间阅读区
+        app.open_file(&content_hits[0].root, &content_hits[0].rel);
+        assert_eq!(app.active_file.as_deref(), Some("guide/usage.md"));
+        assert_eq!(app.active_root.as_deref(), Some(docs.as_path()));
+
+        assert!(search_open_folders(&app.folders, "missing").is_empty());
+        assert!(search_open_folders(&app.folders, "  ").is_empty());
+    }
+
+    #[test]
+    fn search_snippet_and_highlight_cover_long_lines_and_chinese() {
+        let line = "前面很多内容0123456789abcdefghij rust 关键词后面的内容也很多ABCDEFGHIJ0123456789";
+        let snippet = search_snippet(line, "rust");
+        assert!(snippet.starts_with('…'));
+        assert!(snippet.ends_with('…'));
+        assert!(snippet.contains("rust"));
+        assert!(snippet.chars().count() < line.chars().count());
+
+        assert_eq!(
+            match_ranges("Rust rust RUST", "rust"),
+            vec![(0, 4), (5, 9), (10, 14)]
+        );
+        assert_eq!(match_ranges("前标题后", "标题"), vec![(3, 9)]);
+        assert_eq!(match_ranges("没有匹配", "rust"), Vec::new());
+        assert_eq!(match_ranges("abc", ""), Vec::new());
     }
 }
