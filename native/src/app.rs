@@ -102,10 +102,11 @@ enum NoteMode {
     Preview,
 }
 
-/// 笔记栏视图：仅当前文档关联的笔记，或全部笔记。
+/// 笔记栏过滤视图：当前文档关联、未关联（含失效绑定）或全部笔记。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NotesScope {
     Doc,
+    Unbound,
     All,
 }
 
@@ -932,6 +933,11 @@ impl MyViewer {
             return;
         }
         if self.set_note_binding(&note.id, Some(key)) {
+            let doc_key = self.active_doc_key();
+            let scope = effective_notes_scope(self.notes_scope, doc_key.as_deref());
+            if !note_in_scope(&self.note_bindings, doc_key.as_deref(), scope, &note.id) {
+                self.clear_active_note();
+            }
             self.toast("已关联到当前文档");
         }
     }
@@ -944,7 +950,9 @@ impl MyViewer {
         if !self.set_note_binding(&note.id, None) {
             return;
         }
-        if self.notes_scope == NotesScope::Doc {
+        let doc_key = self.active_doc_key();
+        let scope = effective_notes_scope(self.notes_scope, doc_key.as_deref());
+        if !note_in_scope(&self.note_bindings, doc_key.as_deref(), scope, &note.id) {
             self.clear_active_note();
         }
         self.toast("已取消关联");
@@ -960,10 +968,13 @@ impl MyViewer {
         };
         match core::create_note_in(&dir) {
             Ok(meta) => {
-                if let Some(key) = self.active_doc_key() {
-                    if !self.set_note_binding(&meta.id, Some(key)) {
-                        let _ = core::delete_note_in(&dir, &meta.id);
-                        return;
+                // 在「未关联」视图新建时保持未绑定，避免刚创建就从当前列表消失
+                if self.notes_scope != NotesScope::Unbound {
+                    if let Some(key) = self.active_doc_key() {
+                        if !self.set_note_binding(&meta.id, Some(key)) {
+                            let _ = core::delete_note_in(&dir, &meta.id);
+                            return;
+                        }
                     }
                 }
                 self.notes.insert(0, meta.clone());
@@ -1423,6 +1434,8 @@ impl MyViewer {
             .frame(egui::Frame::new().fill(p.surface))
             .show_inside(ui, |ui| {
                 let active_rel = self.active_file.clone();
+                let doc_key = self.active_doc_key();
+                let tab_scope = effective_notes_scope(self.notes_scope, doc_key.as_deref());
                 egui::Frame::new()
                     .inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 8 })
                     .show(ui, |ui| {
@@ -1439,23 +1452,29 @@ impl MyViewer {
                                 }
                             });
                         });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            egui::Frame::new()
+                                .fill(p.surface_2)
+                                .corner_radius(6)
+                                .inner_margin(Margin::same(2))
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    if doc_key.is_some()
+                                        && seg_button(ui, p, "本文档", tab_scope == NotesScope::Doc).clicked()
+                                    {
+                                        self.notes_scope = NotesScope::Doc;
+                                    }
+                                    if seg_button(ui, p, "未关联", tab_scope == NotesScope::Unbound).clicked()
+                                    {
+                                        self.notes_scope = NotesScope::Unbound;
+                                    }
+                                    if seg_button(ui, p, "全部", tab_scope == NotesScope::All).clicked() {
+                                        self.notes_scope = NotesScope::All;
+                                    }
+                                });
+                        });
                         if let Some(rel) = &active_rel {
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                egui::Frame::new()
-                                    .fill(p.surface_2)
-                                    .corner_radius(6)
-                                    .inner_margin(Margin::same(2))
-                                    .show(ui, |ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        if seg_button(ui, p, "本文档", self.notes_scope == NotesScope::Doc).clicked() {
-                                            self.notes_scope = NotesScope::Doc;
-                                        }
-                                        if seg_button(ui, p, "全部", self.notes_scope == NotesScope::All).clicked() {
-                                            self.notes_scope = NotesScope::All;
-                                        }
-                                    });
-                            });
                             ui.add_space(3.0);
                             ui.add(
                                 egui::Label::new(
@@ -1468,20 +1487,17 @@ impl MyViewer {
                         }
                     });
 
-                let doc_key = self.active_doc_key();
-                let mut scope = if doc_key.is_some() {
-                    self.notes_scope
-                } else {
-                    NotesScope::All
-                };
-                // 切回本文档时，当前编辑的笔记若不属于该文档则先保存并退出编辑；
+                let mut scope = effective_notes_scope(self.notes_scope, doc_key.as_deref());
+                // 切换过滤视图或绑定变化后，当前编辑的笔记若不属于可见范围则先保存并退出编辑；
                 // 保存失败就退回全部视图，避免未保存的内容被隐藏
-                if scope == NotesScope::Doc {
-                    if let Some(key) = doc_key.as_deref() {
-                        let visible_active = self.active_note.as_ref().is_some_and(|n| {
-                            self.note_bindings.get(&n.id).is_some_and(|d| d == key)
-                        });
-                        if self.active_note.is_some() && !visible_active {
+                if scope != NotesScope::All {
+                    if let Some(active_id) = self.active_note.as_ref().map(|n| n.id.clone()) {
+                        if !note_in_scope(
+                            &self.note_bindings,
+                            doc_key.as_deref(),
+                            scope,
+                            &active_id,
+                        ) {
                             if self.flush_note_save() {
                                 self.clear_active_note();
                             } else {
@@ -1493,6 +1509,16 @@ impl MyViewer {
                 }
                 let visible_notes =
                     notes_for_scope(&self.notes, &self.note_bindings, doc_key.as_deref(), scope);
+                let all_groups = if scope == NotesScope::All {
+                    Some(group_notes_for_all(
+                        &self.notes,
+                        &self.note_bindings,
+                        doc_key.as_deref(),
+                    ))
+                } else {
+                    None
+                };
+                let active_id = self.active_note.as_ref().map(|n| n.id.clone());
 
                 let editing = self.active_note.is_some();
                 let list_max_h = if editing {
@@ -1510,33 +1536,49 @@ impl MyViewer {
                             .max_height(list_max_h)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                if visible_notes.is_empty() {
+                                if scope == NotesScope::All {
+                                    if self.notes.is_empty() {
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("还没有笔记，点击右上角「新建」随手记一条。")
+                                                    .size(12.5)
+                                                    .color(p.faint),
+                                            )
+                                            .wrap(),
+                                        );
+                                    } else if let Some(groups) = &all_groups {
+                                        show_all_note_groups(
+                                            ui,
+                                            p,
+                                            groups,
+                                            doc_key.as_deref(),
+                                            active_id.as_deref(),
+                                            &self.note_bindings,
+                                            &mut clicked,
+                                        );
+                                    }
+                                } else if visible_notes.is_empty() {
                                     ui.add_space(4.0);
                                     let empty = if scope == NotesScope::Doc {
                                         "这篇文档还没有关联笔记，点击右上角「新建」记一条。"
                                     } else {
-                                        "还没有笔记，点击右上角「新建」随手记一条。"
+                                        "没有未关联的笔记。"
                                     };
                                     ui.add(
                                         egui::Label::new(RichText::new(empty).size(12.5).color(p.faint))
                                             .wrap(),
                                     );
                                 } else {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    for n in &visible_notes {
-                                        let active =
-                                            self.active_note.as_ref().is_some_and(|a| a.id == n.id);
-                                        let badge = if scope == NotesScope::All {
-                                            self.note_bindings.get(&n.id).map(|key| {
-                                                format!("关联：{}", bound_doc_name(key))
-                                            })
-                                        } else {
-                                            None
-                                        };
-                                        if note_item(ui, p, n, active, badge.as_deref()).clicked() {
-                                            clicked = Some(n.id.clone());
-                                        }
-                                    }
+                                    show_note_items(
+                                        ui,
+                                        p,
+                                        &visible_notes,
+                                        active_id.as_deref(),
+                                        &self.note_bindings,
+                                        scope == NotesScope::Unbound,
+                                        &mut clicked,
+                                    );
                                 }
                             });
                         if let Some(id) = clicked {
@@ -2730,6 +2772,45 @@ fn list_item(
     }
 }
 
+fn effective_notes_scope(scope: NotesScope, doc_key: Option<&str>) -> NotesScope {
+    if scope == NotesScope::Doc && doc_key.is_none() {
+        NotesScope::All
+    } else {
+        scope
+    }
+}
+
+fn doc_key_is_live(key: &str) -> bool {
+    std::path::Path::new(key).is_file()
+}
+
+fn doc_key_name(key: &str) -> &str {
+    key.rsplit('/').next().unwrap_or(key)
+}
+
+fn note_is_unbound(bindings: &core::NoteBindings, id: &str) -> bool {
+    match bindings.get(id) {
+        Some(key) => !doc_key_is_live(key),
+        None => true,
+    }
+}
+
+fn note_in_scope(
+    bindings: &core::NoteBindings,
+    doc_key: Option<&str>,
+    scope: NotesScope,
+    id: &str,
+) -> bool {
+    match scope {
+        NotesScope::All => true,
+        NotesScope::Doc => matches!(
+            (bindings.get(id), doc_key),
+            (Some(bound), Some(key)) if bound.as_str() == key
+        ),
+        NotesScope::Unbound => note_is_unbound(bindings, id),
+    }
+}
+
 fn notes_for_scope(
     notes: &[NoteMeta],
     bindings: &core::NoteBindings,
@@ -2739,20 +2820,195 @@ fn notes_for_scope(
     match (scope, doc_key) {
         (NotesScope::Doc, Some(key)) => notes
             .iter()
-            .filter(|n| bindings.get(&n.id).is_some_and(|d| d == key))
+            .filter(|n| bindings.get(&n.id).is_some_and(|d| d.as_str() == key))
+            .cloned()
+            .collect(),
+        (NotesScope::Unbound, _) => notes
+            .iter()
+            .filter(|n| note_is_unbound(bindings, &n.id))
             .cloned()
             .collect(),
         _ => notes.to_vec(),
     }
 }
 
+fn note_badge(bindings: &core::NoteBindings, id: &str) -> Option<String> {
+    bindings.get(id).map(|key| {
+        if doc_key_is_live(key) {
+            format!("关联：{}", doc_key_name(key))
+        } else {
+            format!("关联已失效：{}", doc_key_name(key))
+        }
+    })
+}
+
+struct BoundDocGroup {
+    key: String,
+    notes: Vec<NoteMeta>,
+}
+
+#[derive(Default)]
+struct AllNotesGroups {
+    current: Vec<NoteMeta>,
+    others: Vec<BoundDocGroup>,
+    unbound: Vec<NoteMeta>,
+}
+
+fn group_notes_for_all(
+    notes: &[NoteMeta],
+    bindings: &core::NoteBindings,
+    doc_key: Option<&str>,
+) -> AllNotesGroups {
+    let mut groups = AllNotesGroups::default();
+    for note in notes {
+        match bindings.get(&note.id) {
+            Some(key) if doc_key.is_some_and(|current| current == key.as_str()) => {
+                groups.current.push(note.clone());
+            }
+            Some(key) if doc_key_is_live(key) => {
+                if let Some(group) = groups.others.iter_mut().find(|g| g.key == *key) {
+                    group.notes.push(note.clone());
+                } else {
+                    groups.others.push(BoundDocGroup {
+                        key: key.clone(),
+                        notes: vec![note.clone()],
+                    });
+                }
+            }
+            _ => groups.unbound.push(note.clone()),
+        }
+    }
+    groups
+}
+
 fn bound_doc_name(key: &str) -> String {
-    let name = key.rsplit('/').next().unwrap_or(key);
-    if std::path::Path::new(key).is_file() {
+    let name = doc_key_name(key);
+    if doc_key_is_live(key) {
         name.to_string()
     } else {
         format!("{name}（已失效）")
     }
+}
+
+fn show_note_items(
+    ui: &mut Ui,
+    p: &Palette,
+    notes: &[NoteMeta],
+    active_id: Option<&str>,
+    bindings: &core::NoteBindings,
+    show_badge: bool,
+    clicked: &mut Option<String>,
+) {
+    ui.spacing_mut().item_spacing.y = 2.0;
+    for n in notes {
+        let active = active_id == Some(n.id.as_str());
+        let badge = if show_badge {
+            note_badge(bindings, &n.id)
+        } else {
+            None
+        };
+        if note_item(ui, p, n, active, badge.as_deref()).clicked() {
+            *clicked = Some(n.id.clone());
+        }
+    }
+}
+
+fn show_all_note_groups(
+    ui: &mut Ui,
+    p: &Palette,
+    groups: &AllNotesGroups,
+    doc_key: Option<&str>,
+    active_id: Option<&str>,
+    bindings: &core::NoteBindings,
+    clicked: &mut Option<String>,
+) {
+    ui.spacing_mut().item_spacing.y = 2.0;
+    let group_color = p.muted;
+    let has_active = |notes: &[NoteMeta]| {
+        active_id.is_some_and(|id| notes.iter().any(|n| n.id == id))
+    };
+    if doc_key.is_some() {
+        let active_here = has_active(&groups.current);
+        egui::CollapsingHeader::new(
+            RichText::new(format!("当前文档（{}）", groups.current.len()))
+                .size(12.0)
+                .color(group_color)
+                .strong(),
+        )
+        .id_salt(("notes_group", "current"))
+        .default_open(true)
+        .open(if active_here { Some(true) } else { None })
+        .show(ui, |ui| {
+            if groups.current.is_empty() {
+                ui.label(RichText::new("暂无关联笔记").size(11.5).color(p.faint));
+            } else {
+                show_note_items(ui, p, &groups.current, active_id, bindings, true, clicked);
+            }
+        });
+        ui.add_space(4.0);
+    }
+    let other_total: usize = groups.others.iter().map(|g| g.notes.len()).sum();
+    let active_in_others = groups.others.iter().any(|g| has_active(&g.notes));
+    let other_title = if doc_key.is_some() {
+        "其他文档"
+    } else {
+        "已关联文档"
+    };
+    egui::CollapsingHeader::new(
+        RichText::new(format!("{other_title}（{other_total}）"))
+            .size(12.0)
+            .color(group_color)
+            .strong(),
+    )
+    .id_salt(("notes_group", "others"))
+    .default_open(false)
+    .open(if active_in_others { Some(true) } else { None })
+    .show(ui, |ui| {
+        if groups.others.is_empty() {
+            ui.label(RichText::new("暂无已关联文档的笔记").size(11.5).color(p.faint));
+        } else {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (i, doc) in groups.others.iter().enumerate() {
+                if i > 0 {
+                    ui.add_space(2.0);
+                }
+                let active_here = has_active(&doc.notes);
+                egui::CollapsingHeader::new(
+                    RichText::new(format!(
+                        "{}（{}）",
+                        doc_key_name(&doc.key),
+                        doc.notes.len()
+                    ))
+                    .size(12.0)
+                    .color(p.muted),
+                )
+                .id_salt(("notes_doc_group", doc.key.as_str()))
+                .default_open(false)
+                .open(if active_here { Some(true) } else { None })
+                .show(ui, |ui| {
+                    show_note_items(ui, p, &doc.notes, active_id, bindings, true, clicked);
+                });
+            }
+        }
+    });
+    ui.add_space(4.0);
+    let active_in_unbound = has_active(&groups.unbound);
+    egui::CollapsingHeader::new(
+        RichText::new(format!("未关联（{}）", groups.unbound.len()))
+            .size(12.0)
+            .color(group_color)
+            .strong(),
+    )
+    .id_salt(("notes_group", "unbound"))
+    .default_open(false)
+    .open(if active_in_unbound { Some(true) } else { None })
+    .show(ui, |ui| {
+        if groups.unbound.is_empty() {
+            ui.label(RichText::new("暂无未关联笔记").size(11.5).color(p.faint));
+        } else {
+            show_note_items(ui, p, &groups.unbound, active_id, bindings, true, clicked);
+        }
+    });
 }
 
 fn note_item(
@@ -3003,6 +3259,109 @@ mod tests {
         // 失效/未绑定的文档 key 不匹配任何笔记
         assert!(notes_for_scope(&notes, &bindings, Some("D:/docs/missing.md"), NotesScope::Doc).is_empty());
         assert!(bound_doc_name("D:/docs/missing.md").ends_with("（已失效）"));
+    }
+
+    #[test]
+    fn notes_scope_unbound_and_grouped_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("a.md"), "# A").unwrap();
+        std::fs::write(docs.join("b.md"), "# B").unwrap();
+        let key_a = core::doc_key(&docs, "a.md");
+        let key_b = core::doc_key(&docs, "b.md");
+        let meta = |id: &str| NoteMeta {
+            id: id.into(),
+            title: id.into(),
+            updated_at: 1,
+        };
+        let notes = vec![meta("a-note"), meta("free"), meta("b-note"), meta("stale")];
+        let mut bindings = core::NoteBindings::new();
+        bindings.insert("a-note".into(), key_a.clone());
+        bindings.insert("b-note".into(), key_b.clone());
+        bindings.insert("stale".into(), "D:/docs/missing.md".into());
+        let ids = |list: Vec<NoteMeta>| list.into_iter().map(|n| n.id).collect::<Vec<_>>();
+
+        assert_eq!(
+            ids(notes_for_scope(&notes, &bindings, Some(&key_a), NotesScope::Doc)),
+            vec!["a-note"]
+        );
+        assert_eq!(
+            ids(notes_for_scope(&notes, &bindings, Some(&key_a), NotesScope::Unbound)),
+            vec!["free", "stale"]
+        );
+        assert_eq!(
+            ids(notes_for_scope(&notes, &bindings, None, NotesScope::Doc)),
+            vec!["a-note", "free", "b-note", "stale"]
+        );
+        assert!(note_in_scope(&bindings, Some(&key_a), NotesScope::Doc, "a-note"));
+        assert!(!note_in_scope(&bindings, Some(&key_a), NotesScope::Doc, "free"));
+        assert!(note_in_scope(&bindings, Some(&key_a), NotesScope::Unbound, "free"));
+        assert!(!note_in_scope(&bindings, Some(&key_a), NotesScope::Unbound, "a-note"));
+
+        let groups = group_notes_for_all(&notes, &bindings, Some(&key_a));
+        assert_eq!(ids(groups.current), vec!["a-note"]);
+        assert_eq!(groups.others.len(), 1);
+        assert_eq!(groups.others[0].key, key_b);
+        assert_eq!(ids(groups.others[0].notes.clone()), vec!["b-note"]);
+        assert_eq!(ids(groups.unbound), vec!["free", "stale"]);
+
+        // 未打开文档时全部视图没有当前文档分组，有效绑定按文档归入已关联组
+        let groups = group_notes_for_all(&notes, &bindings, None);
+        assert!(groups.current.is_empty());
+        assert_eq!(
+            groups
+                .others
+                .iter()
+                .map(|g| g.key.as_str())
+                .collect::<Vec<_>>(),
+            vec![key_a.as_str(), key_b.as_str()]
+        );
+        assert_eq!(ids(groups.unbound), vec!["free", "stale"]);
+
+        assert_eq!(
+            note_badge(&bindings, "a-note").as_deref(),
+            Some("关联：a.md")
+        );
+        assert_eq!(
+            note_badge(&bindings, "stale").as_deref(),
+            Some("关联已失效：missing.md")
+        );
+        assert_eq!(note_badge(&bindings, "free"), None);
+    }
+
+    #[test]
+    fn new_note_in_unbound_scope_stays_unbound() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes_dir = tmp.path().join("notes");
+        let docs = tmp.path().join("docs");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("a.md"), "# A").unwrap();
+        let mut app = test_app(notes_dir);
+        open_root(&mut app, &docs, &["a.md"]);
+        app.open_file(&docs, "a.md");
+        app.notes_scope = NotesScope::Unbound;
+
+        app.new_note();
+        let note = app.active_note.clone().expect("应新建笔记");
+        assert!(!app.note_bindings.contains_key(&note.id));
+        let doc_key = app.active_doc_key();
+        let visible = notes_for_scope(
+            &app.notes,
+            &app.note_bindings,
+            doc_key.as_deref(),
+            NotesScope::Unbound,
+        );
+        assert!(visible.iter().any(|n| n.id == note.id));
+        assert!(app.active_note.is_some());
+
+        // 未关联视图里关联到当前文档后，笔记离开该视图并退出编辑
+        app.bind_active_note_to_current_doc();
+        assert!(app.note_bindings.contains_key(&note.id));
+        assert!(app.active_note.is_none());
+        let groups = group_notes_for_all(&app.notes, &app.note_bindings, doc_key.as_deref());
+        assert!(groups.current.iter().any(|n| n.id == note.id));
     }
 
     #[test]
