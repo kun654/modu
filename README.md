@@ -1,10 +1,20 @@
-# MyViewer
+# 墨读 Modu
 
-本地单用户 **Markdown 阅读器 + 随手笔记** 桌面应用。界面简洁、资源占用小，一套代码可构建 Windows / macOS / Linux 桌面端。
+> 一个 6.5 MB 的本地 Markdown 阅读器，打开即读，顺手记两笔。
 
-- **技术栈**：纯 Rust 原生 GUI —— `egui` + `egui_software_backend`（CPU 软件渲染，单进程，不依赖 WebView / GPU 驱动）
+本地单用户 **Markdown 阅读器 + 随手笔记** 桌面应用。纯 Rust 原生 GUI（`egui` + CPU 软件渲染），单进程、不依赖 WebView / GPU 驱动、不联网、无账号；单个可执行文件约 6.5 MB，空闲内存约 15 MB。
+
+**Modu (墨读)** is a tiny local-first Markdown reader and scratchpad written in pure Rust. ~6.5 MB single binary, ~15 MB idle memory, no WebView, no telemetry, no account. 墨读 = 默读：安静地读，随手在边上记。
+
+- **技术栈**：`egui` + `egui_software_backend`（CPU 软件渲染，单进程）
 - **Markdown**：`pulldown-cmark` + `egui_commonmark`，内置多语言轻量代码高亮（沿用原 highlight.js 配色）
 - **产物**：单个可执行文件约 6.5 MB（Release）
+- **协议**：[MIT](LICENSE)
+
+## 下载
+
+- Windows 免安装版：[Releases](https://github.com/kun654/modu/releases/latest) — 下载 `modu-v0.3.0-windows-x64.zip`，解压后运行 `modu.exe`
+- macOS / Linux：按下方「开发」从源码构建
 
 ## 功能
 
@@ -31,7 +41,7 @@
 | macOS | `~/Library/Application Support/com.myviewer.app/notes/` |
 | Linux | `~/.local/share/com.myviewer.app/notes/` |
 
-应用数据目录（上述 `notes/` 的上一级）下的 `settings.json` 保存主题偏好、已打开的文件夹列表、已关闭的项目列表、笔记栏宽度与面板显隐状态（`openFolders` / `closedItems` / `notesWidth` / `showFiles` / `showNotes`）；旧版设置缺少新字段时按默认值处理，旧版单文件夹字段 `lastFolder` 启动时会自动迁移为 `openFolders` 的一个文件夹。`closedItems` 是「根文件夹路径 → 被关闭的相对路径列表」映射（如 `{"D:/.../library": ["proj1/course", "proj1/other.md"]}`），目录项会隐藏其整棵子树；通过「打开文件夹」重新选择被关闭的目录（或再次打开对应根文件夹）会清除覆盖它的关闭项并重新扫描，重启后仍隐藏。右键关闭外部登记的根文件夹会只从 `openFolders` 移除它并清理其 `closedItems`，重启后保持关闭而其他文件夹照常恢复。未打开文件夹时拖入的文档（或文件夹内的 Markdown）复制到应用数据目录下的 `library/`（默认文档库），随后把该库作为 `library` 根打开并写入 `openFolders`。同级的 `note_bindings.json` 保存「笔记 ID → 文档规范绝对路径」的绑定索引（如 `{"note-1797813195902.md": "D:/docs/guide/reading.md"}`），采用临时文件 + 重命名原子写入；文件缺失、损坏或含非法条目时按未绑定处理，不影响笔记内容；已有笔记默认未绑定。
+应用数据目录标识沿用 `com.myviewer.app`，升级自 MyViewer 时不会丢失已有笔记与设置。应用数据目录（上述 `notes/` 的上一级）下的 `settings.json` 保存主题偏好、已打开的文件夹列表、已关闭的项目列表、笔记栏宽度与面板显隐状态（`openFolders` / `closedItems` / `notesWidth` / `showFiles` / `showNotes`）；旧版设置缺少新字段时按默认值处理，旧版单文件夹字段 `lastFolder` 启动时会自动迁移为 `openFolders` 的一个文件夹。`closedItems` 是「根文件夹路径 → 被关闭的相对路径列表」映射（如 `{"D:/.../library": ["proj1/course", "proj1/other.md"]}`），目录项会隐藏其整棵子树；通过「打开文件夹」重新选择被关闭的目录（或再次打开对应根文件夹）会清除覆盖它的关闭项并重新扫描，重启后仍隐藏。右键关闭外部登记的根文件夹会只从 `openFolders` 移除它并清理其 `closedItems`，重启后保持关闭而其他文件夹照常恢复。未打开文件夹时拖入的文档（或文件夹内的 Markdown）复制到应用数据目录下的 `library/`（默认文档库），随后把该库作为 `library` 根打开并写入 `openFolders`。同级的 `note_bindings.json` 保存「笔记 ID → 文档规范绝对路径」的绑定索引（如 `{"note-1797813195902.md": "D:/docs/guide/reading.md"}`），采用临时文件 + 重命名原子写入；文件缺失、损坏或含非法条目时按未绑定处理，不影响笔记内容；已有笔记默认未绑定。
 
 ## 资源占用（Windows 11 实测）
 
@@ -55,7 +65,7 @@
 ```bash
 cd native
 cargo run --release        # 运行
-cargo build --release      # 构建 → native/target/release/myviewer(.exe)
+cargo build --release      # 构建 → native/target/release/modu(.exe)
 cargo test --workspace     # 单元测试（扫描 / 笔记读写与绑定索引 / 路径与图片边界 / 高亮器 / 保存与撤销 / 布局、面板显隐、笔记栏拖动 / library 根容器、文件树、关闭文档与右键关闭/持久化/恢复文件或文件夹 / 搜索已打开文档（标题与内容匹配、摘要裁剪与关键字高亮区间）/ 拖入导入（文件与文件夹）复制、自动重命名与目标判定 / 笔记按文档/未关联过滤与全部视图分组折叠、文档切换绑定）
 ```
 
@@ -97,7 +107,7 @@ Rust、JavaScript / TypeScript、JSON、Bash / Shell、Python、C / C++、Go、J
 - 已打开文件夹时拖入目标按对应根文件树的行判定（根/目录标题 → 对应目录、文件行 → 所在目录；只有一个根时树内空白归入该根根目录，多根时空白处无效；默认库根打开时 `library` 标题行可作为默认库根目录拖入目标）；折叠目录可拖到其标题行，不自动展开。拖入文件夹时先按原文件夹名在目标目录下建立子目录，再把其中 Markdown 按原相对结构复制进去（落在对应根下，即显示在 `library` 内）。未打开文件夹时拖入统一进入默认文档库根目录（不区分光标位置，窗口内任意位置有效）；默认文档库位于应用数据目录下 `library/`，尚未提供选择其它默认位置的设置。已关闭的项不会因拖入被批量恢复；拖入产生的新文件/同名重命名项正常显示。
 - 同名冲突自动重命名：文件按 `name (1).md` 递增，文件夹整体按 `name (1)` 递增（不与已有同名目录合并），不提供覆盖确认。
 - 搜索范围仅限当前已打开文件夹中未关闭（未在 `closedItems` 中隐藏）的 Markdown 文档（匹配相对路径或正文纯文本，大小写不敏感，单关键词子串匹配）；不搜索笔记内容、已关闭项或未打开目录，不支持正则、多关键词与全文索引；每次查询变化或文件列表变化时同步读取文档内容，超大文档/极多文件时可能有短暂停顿；结果摘要只显示首个命中的行（截断为上下文片段）。
-- 外部拖入的光标定位在 Windows 通过 `GetCursorPos` + 窗口标题 `MyViewer` 换算为窗口内坐标；macOS / Linux 回退到 egui 指针位置，未做真实拖放验证。
+- 外部拖入的光标定位在 Windows 通过 `GetCursorPos` + 窗口标题 `墨读 Modu` 换算为窗口内坐标；macOS / Linux 回退到 egui 指针位置，未做真实拖放验证。
 - 笔记与文档绑定：每条笔记最多绑定一个文档，同一文档可绑定多条笔记；绑定按文档的规范绝对路径记录，文档移动/重命名后绑定失效（笔记视为未关联，可在「未关联」视图集中整理，徽标标「关联已失效：文档名」，可手动改绑或取消）；`note_bindings.json` 损坏或缺失时所有笔记按未绑定处理；不提供自动跟随重命名、绑定搜索或跨设备同步。已有笔记默认未绑定。「全部」视图的分组折叠状态仅保存在当前会话，重启后恢复默认。
 - 输入法（IME）与剪贴板走 winit 标准事件，尚未在各平台逐一人工验证。
 - 旧版 Tauri 实现未纳入本仓库（仅保留在本地开发目录作行为参照），当前仓库只包含原生版 `native/` 与文档。
