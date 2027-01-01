@@ -2,10 +2,10 @@
 members = ["vendor/egui_commonmark_backend"]
 
 [package]
-name = "xiaomd"
+name = "tinymd"
 version = "0.3.0"
 edition = "2021"
-description = "小MD XiaoMD — 6.5MB 超小本地 Markdown 阅读器 + 随手笔记（纯 Rust 软件渲染，不依赖 WebView）"
+description = "TinyMD — 6.5MB 超小本地 Markdown 阅读器 + 随手笔记（纯 Rust 软件渲染，不依赖 WebView）"
 
 [dependencies]
 egui = "0.34"
