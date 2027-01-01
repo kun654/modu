@@ -1049,7 +1049,7 @@ impl MyViewer {
             .frame(egui::Frame::new().fill(p.surface).inner_margin(Margin::symmetric(14, 0)))
             .show_inside(ui, |ui| {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.label(RichText::new("墨读 Modu").size(15.0).color(p.text).strong());
+                    ui.label(RichText::new("小MD XiaoMD").size(15.0).color(p.text).strong());
                     ui.add_space(4.0);
 
                     let open_btn = egui::Button::new(RichText::new("打开文件夹").size(13.0).color(p.on_accent))
@@ -2353,7 +2353,7 @@ fn external_drag_cursor_pos(ctx: &egui::Context) -> Option<egui::Pos2> {
         return None;
     }
     // 软件渲染后端没有填充 ViewportInfo::inner_rect，按窗口标题找到窗口再换算客户区坐标
-    let title: Vec<u16> = "墨读 Modu".encode_utf16().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = "小MD XiaoMD".encode_utf16().chain(std::iter::once(0)).collect();
     let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
     if hwnd.is_null() {
         return None;

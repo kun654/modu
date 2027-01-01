@@ -46,7 +46,7 @@ fn load_icon() -> Option<Arc<egui::IconData>> {
 
 fn main() {
     let config = egui_software_backend::SoftwareBackendAppConfiguration::new()
-        .title(Some("墨读 Modu".to_owned()))
+        .title(Some("小MD XiaoMD".to_owned()))
         .app_id(Some("com.myviewer.app".to_owned()))
         .inner_size(Some(egui::vec2(1260.0, 820.0)))
         .min_inner_size(Some(egui::vec2(900.0, 600.0)))
@@ -55,5 +55,5 @@ fn main() {
         install_fonts(&ctx);
         app::MyViewer::new(&ctx)
     })
-    .expect("启动 墨读 Modu 失败");
+    .expect("启动 小MD XiaoMD 失败");
 }
